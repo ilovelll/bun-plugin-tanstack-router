@@ -1,0 +1,5 @@
+[fmt]
+# Match the style @tanstack/router-generator scaffolds into route files
+# (single quotes, no semicolons) so generation and formatting don't fight.
+semi = false
+singleQuote = true

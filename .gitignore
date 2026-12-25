@@ -1,0 +1,6 @@
+node_modules/
+dist/
+examples/basic/dist/
+.tanstack/
+*.log
+.DS_Store

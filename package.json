@@ -1,0 +1,61 @@
+{
+  "name": "bun-plugin-tanstack-router",
+  "version": "0.1.0",
+  "description": "TanStack Router file-based routing for Bun, without Vite. Generates the route tree with @tanstack/router-generator from a native Bun plugin.",
+  "type": "module",
+  "license": "MIT",
+  "author": "johny.li",
+  "keywords": [
+    "bun",
+    "bun-plugin",
+    "tanstack",
+    "tanstack-router",
+    "react-router",
+    "file-routing"
+  ],
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target bun --external @tanstack/router-generator",
+    "test": "bun test",
+    "lint": "bun check && bun check -p examples/basic && bun fmt --check src test examples README.md package.json",
+    "typecheck": "bun check",
+    "example:build": "bun run examples/basic/build.ts",
+    "example:dev": "bun run examples/basic/dev.ts",
+    "example:typecheck": "tsc --noEmit -p examples/basic/tsconfig.json"
+  },
+  "dependencies": {
+    "@tanstack/router-generator": "^1.169.3"
+  },
+  "peerDependencies": {
+    "@tanstack/react-router": "^1.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@tanstack/react-router": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@tanstack/react-router": "^1.172.1",
+    "@types/bun": "^1.5.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.1.2",
+    "zod": "^4.6.7"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  }
+}
