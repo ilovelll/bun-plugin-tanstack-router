@@ -1,5 +1,8 @@
 # bun-plugin-tanstack-router
 
+[![npm version](https://img.shields.io/npm/v/bun-plugin-tanstack-router.svg)](https://www.npmjs.com/package/bun-plugin-tanstack-router)
+[![license](https://img.shields.io/npm/l/bun-plugin-tanstack-router.svg)](https://github.com/ilovelll/bun-plugin-tanstack-router/blob/main/LICENSE)
+
 File-based routing for [TanStack Router](https://tanstack.com/router) in
 [Bun](https://bun.com) — **without Vite**.
 

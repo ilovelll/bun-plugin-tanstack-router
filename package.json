@@ -5,6 +5,17 @@
   "type": "module",
   "license": "MIT",
   "author": "johny.li",
+  "homepage": "https://github.com/ilovelll/bun-plugin-tanstack-router#readme",
+  "bugs": {
+    "url": "https://github.com/ilovelll/bun-plugin-tanstack-router/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ilovelll/bun-plugin-tanstack-router.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
     "bun",
     "bun-plugin",
