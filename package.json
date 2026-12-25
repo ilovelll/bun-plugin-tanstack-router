@@ -1,6 +1,6 @@
 {
   "name": "bun-plugin-tanstack-router",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "TanStack Router file-based routing for Bun, without Vite. Generates the route tree with @tanstack/router-generator from a native Bun plugin.",
   "type": "module",
   "license": "MIT",
@@ -45,8 +45,9 @@
     "example:dev": "bun run examples/basic/dev.ts",
     "example:typecheck": "tsc --noEmit -p examples/basic/tsconfig.json",
     "demo:build": "bun run examples/full/build.ts",
-    "demo:dev": "bun run examples/full/dev.ts",
-    "demo:e2e": "bun run examples/full/e2e/demo.e2e.ts"
+    "demo:dev": "cd examples/full && bun run dev.ts",
+    "demo:e2e": "bun run examples/full/e2e/demo.e2e.ts",
+    "demo:e2e:hmr": "bun run examples/full/e2e/hmr.e2e.ts"
   },
   "dependencies": {
     "@babel/parser": "^8.1.9",

@@ -9,12 +9,17 @@ export const BASEPATH = process.env.BASEPATH ?? '/bun-plugin-tanstack-router'
 export async function buildOnce(
   outdir = path.join(root, 'dist'),
 ): Promise<void> {
+  // Production build: no HMR boundary injection into route files.
+  process.env.NODE_ENV = 'production'
   const result = await Bun.build({
     entrypoints: [path.join(root, 'src/main.tsx')],
     outdir,
     target: 'browser',
     splitting: true,
-    define: { BASEPATH: JSON.stringify(BASEPATH) },
+    define: {
+      BASEPATH: JSON.stringify(BASEPATH),
+      'process.env.NODE_ENV': JSON.stringify('production'),
+    },
     plugins: [
       tanstackRouter({
         root,

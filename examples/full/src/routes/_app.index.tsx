@@ -1,4 +1,5 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
+import { Counter } from '../counter'
 
 export const Route = createFileRoute('/_app/')({
   component: IndexComponent,
@@ -28,6 +29,7 @@ function IndexComponent() {
         <li>useNavigate / useParams / useLocation / useBlocker, remountDeps</li>
         <li>basepath, defaultPreload: 'intent', scrollRestoration, devtools</li>
       </ul>
+      <Counter />
       <button onClick={() => void navigate({ to: '/posts' })}>
         Open posts
       </button>

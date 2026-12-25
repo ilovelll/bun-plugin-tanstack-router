@@ -18,7 +18,9 @@ import {
   splitRouteFile,
   type CodeSplittingOptions,
 } from './code-splitter'
+import { injectHmrAccept, looksLikeRouteFile } from './hmr'
 
+export { HMR_ACCEPT_SNIPPET, injectHmrAccept } from './hmr'
 export {
   defaultCodeSplitGroupings,
   splitRouteIdentNodes,
@@ -152,6 +154,7 @@ interface ResolvedOptions {
   writeRouteFiles: boolean
   watch: boolean
   autoCodeSplitting: boolean
+  addHmr: boolean
   codeSplittingOptions?: CodeSplittingOptions
   onGenerate?: (info: GenerateInfo) => void
   onError?: (error: unknown) => void
@@ -222,6 +225,12 @@ function resolveOptions(options: TanStackRouterPluginOptions): ResolvedOptions {
     writeRouteFiles,
     watch,
     autoCodeSplitting: splitting,
+    // Official default: addHmr on unless explicitly disabled, and never
+    // in production, so prod bundles carry no HMR residue. Set
+    // NODE_ENV=production in production build scripts.
+    addHmr:
+      (codeSplittingOptions?.addHmr ?? true) &&
+      process.env.NODE_ENV !== 'production',
     codeSplittingOptions,
     onGenerate,
     onError,
@@ -384,7 +393,7 @@ export function tanstackRouter(
         }
       })
 
-      if (!resolved.autoCodeSplitting) return
+      if (!resolved.autoCodeSplitting && !resolved.addHmr) return
 
       const routesDirectory = resolved.config.routesDirectory
       const ignorePrefix = resolved.config.routeFileIgnorePrefix
@@ -459,18 +468,34 @@ export function tanstackRouter(
       build.onLoad({ filter: /\.(m|c)?[tj]sx?$/ }, async (args) => {
         if (!isRouteFile(args.path)) return undefined
         const code = readFileSync(args.path, 'utf8')
-        const result = splitRouteFile({
-          code,
-          filename: args.path,
-          target: resolved.config.target,
-          codeSplittingOptions: resolved.codeSplittingOptions,
-        })
-        if (!result) return undefined
+        const result = resolved.autoCodeSplitting
+          ? splitRouteFile({
+              code,
+              filename: args.path,
+              target: resolved.config.target,
+              codeSplittingOptions: resolved.codeSplittingOptions,
+            })
+          : null
+        if (!result) {
+          // Nothing split (root route, no splittable nodes, or splitting
+          // off): still add the HMR boundary in dev, mirroring the
+          // official plugin's dedicated HMR plugin.
+          if (!resolved.addHmr || !looksLikeRouteFile(code)) {
+            return undefined
+          }
+          return {
+            contents: injectHmrAccept(code),
+            loader: loaderFor(args.path),
+            resolveDir: path.dirname(args.path),
+          }
+        }
         for (const [specifier, contents] of result.virtuals) {
           virtualModules.set(specifier, contents)
         }
         return {
-          contents: result.reference,
+          contents: resolved.addHmr
+            ? injectHmrAccept(result.reference)
+            : result.reference,
           loader: loaderFor(args.path),
           resolveDir: path.dirname(args.path),
         }

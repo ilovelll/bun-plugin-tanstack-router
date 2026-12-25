@@ -8,6 +8,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { splitRouteFile, splitSpecifier } from '../src/code-splitter'
+import { injectHmrAccept } from '../src/hmr'
 
 const file = '/app/src/routes/posts.tsx'
 const head = `import { createFileRoute } from '@tanstack/react-router'\n`
@@ -264,6 +265,14 @@ describe('known intentional differences (upstream shared bindings)', () => {
   // code-splitter-scope/module-state tests). This plugin does not (documented
   // in README); a shared mutable binding is initialised per chunk.
   test.skip('shared mutable binding initialised once across chunks', () => {})
-  // Upstream addHmr injects Vite HMR runtime; here addHmr is a no-op.
-  test.skip('addHmr injects hot-reload runtime', () => {})
+  // Upstream addHmr injects an import.meta.hot.accept boundary into
+  // route files; Bun's dev server speaks the same API, so we inject
+  // the same literal boundary (see test/hmr.test.ts for the plugin
+  // wiring and examples/full/e2e/hmr.e2e.ts for the browser proof).
+  test('addHmr injects hot-reload runtime', () => {
+    const r = split(
+      `${head}export const Route = createFileRoute('/posts')({ component: () => <div>INLINE</div> })`,
+    )!
+    expect(injectHmrAccept(r.reference)).toContain('import.meta.hot.accept()')
+  })
 })

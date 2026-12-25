@@ -81,8 +81,15 @@ export interface CodeSplittingOptions {
   /** Route option keys to delete from the route (e.g. `['loader']` in a client-only build). */
   deleteNodes?: Array<string>
   /**
-   * Accepted for option compatibility with the official plugin, but Bun
-   * has no Vite-style HMR runtime to inject into, so it is a no-op here.
+   * Inject an `import.meta.hot.accept()` HMR boundary into route files
+   * during development, like the official plugin. Bun's fullstack dev
+   * server (`Bun.serve` HTML entry + `development: { hmr: true }`)
+   * speaks the same `import.meta.hot` API as Vite, so route edits hot
+   * update in place instead of reloading the page. Injection also
+   * happens when `autoCodeSplitting` is off (the official plugin ships
+   * a dedicated HMR plugin for that case), and never when
+   * `NODE_ENV=production`.
+   * @default true
    */
   addHmr?: boolean
 }

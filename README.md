@@ -80,7 +80,7 @@ project root is honoured too; inline options win.
 | `generatedRouteTree`   | `'./src/routeTree.gen.ts'` | Where the route tree is written.                                                                                                                        |
 | `target`               | `'react'`                  | Generator target (`'react' \| 'solid' \| 'vue'`; only React is tested).                                                                                 |
 | `autoCodeSplitting`    | `false`                    | Split route components into lazy chunks (see below). Requires `splitting: true` in `Bun.build`.                                                         |
-| `codeSplittingOptions` | —                          | `splitBehavior` / `defaultBehavior` / `deleteNodes`, same shape as the official plugin.                                                                 |
+| `codeSplittingOptions` | —                          | `splitBehavior` / `defaultBehavior` / `deleteNodes` / `addHmr`, same shape as the official plugin.                                                      |
 | `root`                 | `process.cwd()`            | Project root that relative paths and `tsr.config.json` resolve against.                                                                                 |
 | `watch`                | `false`                    | Keep regenerating on route file changes while the host process lives (see below).                                                                       |
 | `writeRouteFiles`      | `true`                     | Scaffold new route files and keep `createFileRoute('…')` path arguments up to date, like the official plugin. Set `false` to only write the route tree. |
@@ -119,10 +119,76 @@ control, `deleteNodes` to strip route options, and an inline
 `loader` and `pendingComponent` can be split too by including them in a
 grouping (`loader` uses `lazyFn`). Nodes in the same group share a chunk.
 
-### Watch mode / dev
+### Dev server + HMR
 
-`Bun.build` has no watch mode of its own, so this package provides the
-route-watching half and leaves serving/rebuilding to your dev script:
+Bun's fullstack dev server (`Bun.serve` with an HTML entry and
+`development: { hmr: true }`) provides React Fast Refresh and the
+Vite-style `import.meta.hot` API. This plugin plugs into it via
+`bunfig.toml`:
+
+```toml
+# bunfig.toml
+[serve.static]
+plugins = ["./dev-plugin.ts"]
+```
+
+```ts
+// dev-plugin.ts
+import { tanstackRouter } from 'bun-plugin-tanstack-router'
+
+export default tanstackRouter({
+  routesDirectory: './src/routes',
+  generatedRouteTree: './src/routeTree.gen.ts',
+  autoCodeSplitting: true,
+  watch: true, // regenerate routeTree.gen.ts on route add/remove
+})
+```
+
+```ts
+// dev.ts
+import index from './index.html'
+
+Bun.serve({
+  port: 3000,
+  routes: { '/*': index },
+  development: { hmr: true, console: true },
+})
+```
+
+with `index.html` loading your entry (`<script type="module"
+src="./src/main.tsx">`). Run it from the project root so `bunfig.toml`
+is picked up.
+
+How HMR works here, mirroring the official plugin's `addHmr`
+(default `true`, never injected when `NODE_ENV=production` — set that
+in production build scripts; `Bun.build` also dead-code-eliminates
+`import.meta.hot`, so prod bundles carry no residue):
+
+- Every route file gets a literal `import.meta.hot.accept()` boundary
+  appended in dev. Route files export the non-component `Route`
+  binding, which breaks Fast Refresh boundaries; the accept boundary
+  makes route edits hot update in place with component state
+  preserved instead of reloading the page. This happens with or
+  without `autoCodeSplitting`, like the official plugin's dedicated
+  HMR plugin. Opt out with
+  `codeSplittingOptions: { addHmr: false }`.
+- Plain components Fast Refresh as usual.
+- Adding/removing a route file regenerates `routeTree.gen.ts`
+  (`watch: true`). To absorb that without a reload, accept the
+  generated tree in your router module and re-render with a fresh
+  router from the entry — see `examples/full/src/router.tsx` and
+  `examples/full/src/main.tsx` for the exact template (entry reuses
+  the React root via `import.meta.hot.data`). Note
+  `import.meta.hot` must be used literally: `import.meta.hot?.data`
+  counts as indirect use and Bun rejects it.
+- In dev, split route modules are bundled eagerly (the dev server has
+  no `splitting` option); lazy chunks are a production `Bun.build`
+  behaviour, same as Vite dev vs build.
+
+### Watch mode (without the dev server)
+
+`Bun.build` has no watch mode of its own, so this package also
+provides the route-watching half for custom dev scripts:
 
 ```ts
 // dev.ts
@@ -144,9 +210,8 @@ debounces bursts of file events, and regenerates when route files are
 added, removed or changed.
 
 Alternatively, pass `watch: true` to the plugin itself inside a
-long-running process (e.g. a `Bun.serve` dev server that calls `Bun.build`
-per request). That watcher is `unref`ed, so one-shot build scripts still
-exit normally.
+long-running process. That watcher is `unref`ed, so one-shot build
+scripts still exit normally.
 
 For a one-off generation without bundling (CI, `prebuild`, editor tooling):
 
@@ -191,7 +256,8 @@ It covers the full usage surface:
 
 ```sh
 bun run demo:build          # bundle examples/full to examples/full/dist
-bun run demo:dev            # watch routes + rebuild + serve on :3001
+bun run demo:dev            # Bun.serve dev server with HMR on :3001
+bun run demo:e2e:hmr        # Playwright HMR checks (edit route/component, add route)
 bun run demo:e2e            # Playwright click-through of every demo entry
 ```
 
@@ -205,9 +271,12 @@ with `bunx playwright install chromium`.
 
 ## Differences from the Vite plugin
 
-- **No dev server / HMR.** Vite's plugin hooks into Vite's dev server and
-  HMR graph. Bun has no equivalent plugin surface for that; you compose
-  `watchRoutes` with your own server/rebuild loop instead.
+- **HMR works, with one template step.** Route/component edits hot
+  update with state preserved via injected `import.meta.hot.accept()`
+  boundaries (see [Dev server + HMR](#dev-server--hmr)). Adding or
+  removing a route file regenerates the tree and re-renders with a
+  fresh router (state resets, no page reload); the official plugin
+  patches route options in place and preserves slightly more.
 - **Automatic code splitting works, with one caveat.** Split nodes are
   transformed the same way as the official plugin, but module-level
   bindings shared between split and non-split options are not extracted
@@ -216,8 +285,7 @@ with `bunx playwright install chromium`.
   are deduplicated by the bundler as usual. References to the route
   itself from split code (`Route.useSearch()`, `Route.useParams()`,
   `Route.fullPath`, ...) are handled: the binding is recreated in the
-  split chunk via `getRouteApi(routeId)`. `addHmr` is accepted for
-  option compatibility and is a no-op.
+  split chunk via `getRouteApi(routeId)`.
 - **Route tree generation is identical.** Same generator, same options,
   same `tsr.config.json`, same route-file scaffolding. Switching a project
   between Vite and Bun does not change the generated file.
@@ -230,8 +298,11 @@ with `bunx playwright install chromium`.
 
 1. ~~**`autoCodeSplitting`**~~ — done (see above). Remaining gap: shared
    module-level bindings are not extracted into a shared chunk.
-2. **Dev ergonomics** — tighter integration helpers for `Bun.serve`-based
-   dev servers (rebuild-on-route-change without boilerplate).
+2. ~~**Dev ergonomics / HMR**~~ — done: `Bun.serve` HTML entry +
+   `bunfig.toml` plugin + injected accept boundaries. Remaining gap:
+   route add/remove resets state (fresh router) instead of patching
+   route options in place like the official plugin.
+3. **Shared-bindings extraction** — see the code-splitting caveat above.
 
 ## Tests
 

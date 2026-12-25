@@ -1,53 +1,25 @@
-import path from 'node:path'
-import { watchRoutes } from 'bun-plugin-tanstack-router'
-import { BASEPATH, buildOnce } from './build'
-
-const root = import.meta.dir
-const dist = path.join(root, 'dist')
-
-let building = false
-let queued = false
-async function rebuild() {
-  if (building) {
-    queued = true
-    return
-  }
-  building = true
-  try {
-    await buildOnce()
-  } catch (error) {
-    console.error(error)
-  } finally {
-    building = false
-    if (queued) {
-      queued = false
-      void rebuild()
-    }
-  }
-}
-
-const watcher = watchRoutes({
-  root,
-  routesDirectory: './src/routes',
-  generatedRouteTree: './src/routeTree.gen.ts',
-  onGenerate: () => void rebuild(),
-})
-await watcher.ready
-await buildOnce()
+// Dev server with HMR: Bun's fullstack dev server bundles the HTML
+// entry on the fly (plugins come from bunfig.toml), serves React Fast
+// Refresh + import.meta.hot, and the plugin injects an
+// import.meta.hot.accept() boundary into every route file, so editing
+// a route component hot updates in place with state preserved.
+// Adding/removing a route file regenerates routeTree.gen.ts (plugin
+// watch mode) and the update propagates to the entry's accept
+// boundary in src/main.tsx — no full page reload.
+//
+// Run from this directory so bunfig.toml is picked up:
+//   bun run demo:dev        (from the repo root; see package.json)
+import index from './dev.html'
 
 const server = Bun.serve({
-  port: 3001,
-  async fetch(request) {
-    const url = new URL(request.url)
-    const rel = url.pathname.startsWith(BASEPATH)
-      ? url.pathname.slice(BASEPATH.length)
-      : url.pathname
-    const file = Bun.file(path.join(dist, rel))
-    if (rel !== '/' && (await file.exists())) return new Response(file)
-    return new Response(Bun.file(path.join(dist, 'index.html')), {
-      headers: { 'content-type': 'text/html' },
-    })
+  port: Number(process.env.PORT ?? 3001),
+  routes: {
+    '/*': index,
+  },
+  development: {
+    hmr: true,
+    console: true,
   },
 })
 
-console.log(`Demo dev server: http://localhost:${server.port}${BASEPATH}/`)
+console.log(`Demo dev server (HMR): http://localhost:${server.port}/`)
