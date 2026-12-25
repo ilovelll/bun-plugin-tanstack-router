@@ -18,7 +18,7 @@ async function rebuild() {
   }
   building = true
   try {
-    await buildOnce(false)
+    await buildOnce(true)
   } catch (error) {
     console.error(error)
   } finally {

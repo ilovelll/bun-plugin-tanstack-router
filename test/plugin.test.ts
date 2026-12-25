@@ -127,19 +127,8 @@ describe('tanstackRouter plugin', () => {
     expect(generated).toContain("'/posts/$id'")
   })
 
-  test('throws a clear error for autoCodeSplitting: true', () => {
-    expect(() => tanstackRouter({ autoCodeSplitting: true })).toThrow(
-      /autoCodeSplitting.*not supported yet/,
-    )
-  })
-
-  test('generateRouteTree and watchRoutes also reject autoCodeSplitting', async () => {
-    await expect(
-      generateRouteTree({ autoCodeSplitting: true }),
-    ).rejects.toThrow(/not supported yet/)
-    expect(() => watchRoutes({ autoCodeSplitting: true })).toThrow(
-      /not supported yet/,
-    )
+  test('accepts autoCodeSplitting: true', () => {
+    expect(() => tanstackRouter({ autoCodeSplitting: true })).not.toThrow()
   })
 })
 

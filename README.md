@@ -11,9 +11,10 @@ so the generated `routeTree.gen.ts` — and therefore all route type
 inference — is identical to what the Vite plugin produces. Only the host
 integration is Bun-specific.
 
-> **Status: MVP.** Route tree generation, watch mode and the full
-> file-routing type experience work today. Automatic code splitting does
-> not (yet) — see [Roadmap](#roadmap).
+> **Status: early.** Route tree generation, watch mode, automatic code
+> splitting and the full file-routing type experience work today. See
+> [Differences from the Vite plugin](#differences-from-the-vite-plugin)
+> for what is still missing (mainly HMR).
 
 ## Install
 
@@ -70,22 +71,50 @@ Option names match the official plugin, because both pass them through to
 `@tanstack/router-generator`'s config schema. A `tsr.config.json` in the
 project root is honoured too; inline options win.
 
-| Option               | Default                    | Description                                                                                                                                             |
-| -------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `routesDirectory`    | `'./src/routes'`           | Directory containing route files.                                                                                                                       |
-| `generatedRouteTree` | `'./src/routeTree.gen.ts'` | Where the route tree is written.                                                                                                                        |
-| `target`             | `'react'`                  | Generator target (`'react' \| 'solid' \| 'vue'`; only React is tested).                                                                                 |
-| `autoCodeSplitting`  | `false`                    | **Not supported yet** — passing `true` throws. See [Roadmap](#roadmap).                                                                                 |
-| `root`               | `process.cwd()`            | Project root that relative paths and `tsr.config.json` resolve against.                                                                                 |
-| `watch`              | `false`                    | Keep regenerating on route file changes while the host process lives (see below).                                                                       |
-| `writeRouteFiles`    | `true`                     | Scaffold new route files and keep `createFileRoute('…')` path arguments up to date, like the official plugin. Set `false` to only write the route tree. |
-| `onGenerate`         | —                          | Callback after each successful (re)generation.                                                                                                          |
-| `onError`            | `console.error`            | Callback for generation errors in watch mode.                                                                                                           |
+| Option                 | Default                    | Description                                                                                                                                             |
+| ---------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `routesDirectory`      | `'./src/routes'`           | Directory containing route files.                                                                                                                       |
+| `generatedRouteTree`   | `'./src/routeTree.gen.ts'` | Where the route tree is written.                                                                                                                        |
+| `target`               | `'react'`                  | Generator target (`'react' \| 'solid' \| 'vue'`; only React is tested).                                                                                 |
+| `autoCodeSplitting`    | `false`                    | Split route components into lazy chunks (see below). Requires `splitting: true` in `Bun.build`.                                                         |
+| `codeSplittingOptions` | —                          | `splitBehavior` / `defaultBehavior` / `deleteNodes`, same shape as the official plugin.                                                                 |
+| `root`                 | `process.cwd()`            | Project root that relative paths and `tsr.config.json` resolve against.                                                                                 |
+| `watch`                | `false`                    | Keep regenerating on route file changes while the host process lives (see below).                                                                       |
+| `writeRouteFiles`      | `true`                     | Scaffold new route files and keep `createFileRoute('…')` path arguments up to date, like the official plugin. Set `false` to only write the route tree. |
+| `onGenerate`           | —                          | Callback after each successful (re)generation.                                                                                                          |
+| `onError`              | `console.error`            | Callback for generation errors in watch mode.                                                                                                           |
 
 Any other generator config option (`routeFileIgnorePrefix`,
 `routeFileIgnorePattern`, `quoteStyle`, `semicolons`, `disableTypes`,
 `addExtensions`, `indexToken`, `routeToken`, `virtualRouteConfig`, …) can
 be passed through as-is.
+
+### Automatic code splitting
+
+```ts
+const result = await Bun.build({
+  entrypoints: ['./src/main.tsx'],
+  outdir: './dist',
+  target: 'browser',
+  splitting: true, // required: emit lazy chunks as separate files
+  plugins: [tanstackRouter({ autoCodeSplitting: true })],
+})
+```
+
+Like the official Vite plugin, each route file is transformed inside the
+bundler's module graph: `component`, `errorComponent` and
+`notFoundComponent` move into lazily loaded chunks (via
+`lazyRouteComponent`), while `beforeLoad`, `validateSearch`, `loaderDeps`
+and the rest of the route options stay in the main bundle. Root routes are
+never split, and manual `.lazy.tsx` files are left alone.
+
+`codeSplittingOptions` mirrors the official plugin:
+`defaultBehavior` (default `[['component'], ['errorComponent'],
+['notFoundComponent']]`), `splitBehavior({ routeId })` for per-route
+control, `deleteNodes` to strip route options, and an inline
+`codeSplitGroupings` option in a route file, which wins over both.
+`loader` and `pendingComponent` can be split too by including them in a
+grouping (`loader` uses `lazyFn`). Nodes in the same group share a chunk.
 
 ### Watch mode / dev
 
@@ -141,9 +170,13 @@ bun run example:typecheck   # tsc --noEmit
 - **No dev server / HMR.** Vite's plugin hooks into Vite's dev server and
   HMR graph. Bun has no equivalent plugin surface for that; you compose
   `watchRoutes` with your own server/rebuild loop instead.
-- **No automatic code splitting (yet).** See below. Manual splitting via
-  `.lazy.tsx` route files and `lazyRouteComponent` works as usual — pair
-  it with `splitting: true` in `Bun.build`.
+- **Automatic code splitting works, with one caveat.** Split nodes are
+  transformed the same way as the official plugin, but module-level
+  bindings shared between split and non-split options are not extracted
+  into a shared chunk, so a shared _mutable_ module-level binding would
+  be initialised once per chunk instead of once overall. Shared imports
+  are deduplicated by the bundler as usual. `addHmr` is accepted for
+  option compatibility and is a no-op.
 - **Route tree generation is identical.** Same generator, same options,
   same `tsr.config.json`, same route-file scaffolding. Switching a project
   between Vite and Bun does not change the generated file.
@@ -154,12 +187,8 @@ bun run example:typecheck   # tsc --noEmit
 
 ## Roadmap
 
-1. **`autoCodeSplitting`** — the planned second phase. The official plugin
-   transforms each route file inside the bundler's module graph, moving the
-   component into a lazily loaded chunk. The Bun equivalent is an `onLoad`
-   transform plus `Bun.build`'s `splitting`, and needs care to match the
-   generator's expectations. Until it lands, `autoCodeSplitting: true`
-   throws a descriptive error rather than being silently ignored.
+1. ~~**`autoCodeSplitting`**~~ — done (see above). Remaining gap: shared
+   module-level bindings are not extracted into a shared chunk.
 2. **Dev ergonomics** — tighter integration helpers for `Bun.serve`-based
    dev servers (rebuild-on-route-change without boilerplate).
 

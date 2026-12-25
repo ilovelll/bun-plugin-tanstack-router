@@ -11,6 +11,21 @@ import {
   resolveConfigPath,
   type Config,
 } from '@tanstack/router-generator'
+import {
+  SPLIT_NAMESPACE,
+  SPLIT_SPECIFIER_PREFIX,
+  parseSplitSpecifier,
+  splitRouteFile,
+  type CodeSplittingOptions,
+} from './code-splitter'
+
+export {
+  defaultCodeSplitGroupings,
+  splitRouteIdentNodes,
+  type CodeSplitGroupings,
+  type CodeSplittingOptions,
+  type SplitRouteIdentNode,
+} from './code-splitter'
 
 /**
  * Options for {@link tanstackRouter}.
@@ -42,18 +57,19 @@ export interface TanStackRouterPluginOptions extends Omit<
    */
   target?: 'react' | 'solid' | 'vue'
   /**
-   * Automatic code splitting is **not supported yet**.
+   * Split route components (and, per `codeSplittingOptions`, other route
+   * options) into lazily loaded chunks, like the official Vite plugin.
    *
-   * The official plugin implements it by transforming every route file
-   * (splitting the component into a `.lazy` chunk) inside the bundler's
-   * module graph. This MVP only generates the route tree, so passing
-   * `true` throws instead of silently ignoring the option. It is the
-   * planned second phase of this package; until then, use manual
-   * `.lazy.tsx` route files / `lazyRouteComponent` for code splitting.
+   * Requires `splitting: true` in your `Bun.build` config so the lazy
+   * chunks are emitted as separate files. `beforeLoad`, `validateSearch`
+   * and friends stay in the main bundle; `component` / `errorComponent` /
+   * `notFoundComponent` are split by default.
    *
    * @default false
    */
   autoCodeSplitting?: boolean
+  /** Fine-grained control over automatic code splitting. */
+  codeSplittingOptions?: CodeSplittingOptions
   /**
    * Project root that relative `routesDirectory` / `generatedRouteTree`
    * paths (and an optional `tsr.config.json`) are resolved against.
@@ -101,7 +117,26 @@ export interface GenerateInfo {
  */
 export interface TanStackRouterBunPlugin {
   name: string
-  setup(build: { onStart(callback: () => void | Promise<void>): unknown }): void
+  setup(build: {
+    onStart(callback: () => void | Promise<void>): unknown
+    onResolve(
+      options: { filter: RegExp; namespace?: string },
+      callback: (args: {
+        path: string
+      }) => { path: string; namespace?: string } | undefined,
+    ): unknown
+    onLoad(
+      options: { filter: RegExp; namespace?: string },
+      callback: (args: { path: string }) => Promise<
+        | {
+            contents: string
+            loader: 'js' | 'jsx' | 'ts' | 'tsx'
+            resolveDir?: string
+          }
+        | undefined
+      >,
+    ): unknown
+  }): void
 }
 
 export interface WatchHandle {
@@ -116,16 +151,11 @@ interface ResolvedOptions {
   root: string
   writeRouteFiles: boolean
   watch: boolean
+  autoCodeSplitting: boolean
+  codeSplittingOptions?: CodeSplittingOptions
   onGenerate?: (info: GenerateInfo) => void
   onError?: (error: unknown) => void
 }
-
-const AUTO_CODE_SPLITTING_ERROR =
-  'bun-plugin-tanstack-router: `autoCodeSplitting: true` is not supported yet. ' +
-  'This MVP generates the route tree with @tanstack/router-generator but does ' +
-  'not transform route files into lazy chunks inside the Bun bundler graph ' +
-  '(that is the planned second phase). Remove the option, or use manual ' +
-  '`.lazy.tsx` route files / `lazyRouteComponent` for code splitting today.'
 
 function resolveOptions(options: TanStackRouterPluginOptions): ResolvedOptions {
   const {
@@ -134,16 +164,15 @@ function resolveOptions(options: TanStackRouterPluginOptions): ResolvedOptions {
     writeRouteFiles = true,
     onGenerate,
     onError,
-    autoCodeSplitting,
+    autoCodeSplitting = false,
+    codeSplittingOptions,
     ...generatorOptions
   } = options
 
-  if (autoCodeSplitting) {
-    throw new Error(AUTO_CODE_SPLITTING_ERROR)
-  }
-  if (generatorOptions.experimental?.enableCodeSplitting) {
-    throw new Error(AUTO_CODE_SPLITTING_ERROR)
-  }
+  const splitting =
+    autoCodeSplitting ||
+    generatorOptions.experimental?.enableCodeSplitting ||
+    false
 
   // `getConfig` applies the official defaults, merges a `tsr.config.json`
   // found in `root` (inline options win) and resolves relative paths
@@ -183,11 +212,20 @@ function resolveOptions(options: TanStackRouterPluginOptions): ResolvedOptions {
         ? undefined
         : path.join(root, '.tanstack', 'tmp')
   const config = getConfig(
-    { ...generatorOptions, tmpDir, autoCodeSplitting: false },
+    { ...generatorOptions, tmpDir, autoCodeSplitting: splitting },
     root,
   )
 
-  return { config, root, writeRouteFiles, watch, onGenerate, onError }
+  return {
+    config,
+    root,
+    writeRouteFiles,
+    watch,
+    autoCodeSplitting: splitting,
+    codeSplittingOptions,
+    onGenerate,
+    onError,
+  }
 }
 
 function createGenerator(resolved: ResolvedOptions): Generator {
@@ -333,6 +371,8 @@ export function tanstackRouter(
   const generator = createGenerator(resolved)
   let watcher: FSWatcher | undefined
 
+  const virtualModules = new Map<string, string>()
+
   return {
     name: 'bun-plugin-tanstack-router',
     setup(build) {
@@ -341,6 +381,98 @@ export function tanstackRouter(
         resolved.onGenerate?.(generateInfo(resolved))
         if (resolved.watch && !watcher) {
           watcher = startWatcher(resolved, generator, { unref: true })
+        }
+      })
+
+      if (!resolved.autoCodeSplitting) return
+
+      const routesDirectory = resolved.config.routesDirectory
+      const ignorePrefix = resolved.config.routeFileIgnorePrefix
+      const ignorePattern = resolved.config.routeFileIgnorePattern
+        ? new RegExp(resolved.config.routeFileIgnorePattern)
+        : undefined
+
+      const isRouteFile = (file: string): boolean => {
+        const relative = path.relative(routesDirectory, file)
+        if (relative.startsWith('..') || path.isAbsolute(relative)) {
+          return false
+        }
+        if (!/\.(m|c)?[tj]sx?$/.test(file)) return false
+        const basename = path.basename(file)
+        if (ignorePrefix && basename.startsWith(ignorePrefix)) return false
+        if (ignorePattern?.test(relative)) return false
+        // Manual lazy route files are already split; leave them alone.
+        if (/\.lazy\.(m|c)?[tj]sx?$/.test(basename)) return false
+        return true
+      }
+
+      const loaderFor = (file: string): 'js' | 'jsx' | 'ts' | 'tsx' =>
+        file.endsWith('.tsx')
+          ? 'tsx'
+          : file.endsWith('.ts')
+            ? 'ts'
+            : file.endsWith('.jsx')
+              ? 'jsx'
+              : 'js'
+
+      build.onResolve(
+        { filter: new RegExp(`^${SPLIT_SPECIFIER_PREFIX}`) },
+        (args) => ({ path: args.path, namespace: SPLIT_NAMESPACE }),
+      )
+
+      build.onLoad(
+        { filter: /.*/, namespace: SPLIT_NAMESPACE },
+        async (args) => {
+          let contents = virtualModules.get(args.path)
+          if (contents === undefined) {
+            // The reference module normally registers its virtuals first;
+            // regenerate from disk if this build reached the virtual
+            // module first (e.g. a stale importer from a previous build).
+            const { filename, group } = parseSplitSpecifier(args.path)
+            const code = readFileSync(filename, 'utf8')
+            const result = splitRouteFile({
+              code,
+              filename,
+              target: resolved.config.target,
+              codeSplittingOptions: {
+                ...resolved.codeSplittingOptions,
+                defaultBehavior: [group],
+                splitBehavior: undefined,
+              },
+            })
+            contents = result?.virtuals.get(args.path)
+            if (contents === undefined) {
+              throw new Error(
+                `bun-plugin-tanstack-router: could not produce split module ${args.path}`,
+              )
+            }
+          }
+          const { filename } = parseSplitSpecifier(args.path)
+          return {
+            contents,
+            loader: loaderFor(filename),
+            resolveDir: path.dirname(filename),
+          }
+        },
+      )
+
+      build.onLoad({ filter: /\.(m|c)?[tj]sx?$/ }, async (args) => {
+        if (!isRouteFile(args.path)) return undefined
+        const code = readFileSync(args.path, 'utf8')
+        const result = splitRouteFile({
+          code,
+          filename: args.path,
+          target: resolved.config.target,
+          codeSplittingOptions: resolved.codeSplittingOptions,
+        })
+        if (!result) return undefined
+        for (const [specifier, contents] of result.virtuals) {
+          virtualModules.set(specifier, contents)
+        }
+        return {
+          contents: result.reference,
+          loader: loaderFor(args.path),
+          resolveDir: path.dirname(args.path),
         }
       })
     },

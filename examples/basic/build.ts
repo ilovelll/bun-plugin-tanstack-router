@@ -8,12 +8,14 @@ export async function buildOnce(withPlugin = true): Promise<void> {
     entrypoints: [path.join(root, 'src/main.tsx')],
     outdir: path.join(root, 'dist'),
     target: 'browser',
+    splitting: true,
     plugins: withPlugin
       ? [
           tanstackRouter({
             root,
             routesDirectory: './src/routes',
             generatedRouteTree: './src/routeTree.gen.ts',
+            autoCodeSplitting: true,
           }),
         ]
       : [],
