@@ -6,6 +6,14 @@ import type {
   ObjectExpression,
   ObjectProperty,
 } from '@babel/types'
+import {
+  collectBindingReferences,
+  collectReferences,
+  collectTopLevelBindings,
+  type AstNode,
+  type ReferenceOccurrence,
+  type TopLevelBinding,
+} from './shared-bindings'
 
 /**
  * Automatic code splitting for route files, modelled on the official
@@ -33,15 +41,20 @@ import type {
  *   files — plus a computed `fullPath`. (Importing the real `Route` back
  *   from the reference module would form a static/dynamic cycle that
  *   Bun's splitter merges into the main chunk, defeating the split.)
+ * - Module-level local bindings referenced by options in two or more
+ *   groups (split groupings plus the non-split options, like the
+ *   official plugin's `computeSharedBindings`) are extracted into a
+ *   shared virtual module (`bun-tsr-shared:<file>`) that the reference
+ *   and split modules import from, so a shared mutable singleton is
+ *   initialised exactly once. Bindings that transitively depend on the
+ *   route binding itself are not extracted (official behaviour; split
+ *   code gets `Route` back via `getRouteApi` instead). A shared binding
+ *   that code outside the shared module reassigns cannot be a plain
+ *   import (imports are read-only), so it lives on an exported holder
+ *   object (`$$sharedState`) and references are rewritten to it.
  * - Dead code left behind on either side (the component implementation in
  *   the reference module, guard-only imports in the virtual module) is
  *   removed by Bun's tree shaking.
- *
- * Known difference from the official plugin: module-level bindings shared
- * between split and non-split options are not extracted into a shared
- * virtual module, so a shared *mutable* module-level binding would be
- * initialised once per chunk instead of once overall. Shared imports are
- * deduplicated by the bundler as usual.
  */
 
 export const splitRouteIdentNodes = [
@@ -96,6 +109,7 @@ export interface CodeSplittingOptions {
 
 export const SPLIT_NAMESPACE = 'bun-tsr-split'
 export const SPLIT_SPECIFIER_PREFIX = 'bun-tsr-split:'
+export const SHARED_SPECIFIER_PREFIX = 'bun-tsr-shared:'
 
 const SPLIT_NODE_META: Record<
   SplitRouteIdentNode,
@@ -135,6 +149,11 @@ export interface SplitRouteFileResult {
   virtuals: Map<string, string>
   /** Split nodes that were actually present and split. */
   splitNodes: Array<SplitRouteIdentNode>
+  /**
+   * Module-level bindings extracted into the shared virtual module
+   * (present in `virtuals` under the `bun-tsr-shared:` specifier).
+   */
+  sharedBindings: Array<string>
   routeId: string
 }
 
@@ -459,6 +478,20 @@ export function parseSplitSpecifier(specifier: string): {
   return { filename, group }
 }
 
+export function sharedSpecifier(filename: string): string {
+  return `${SHARED_SPECIFIER_PREFIX}${filename}`
+}
+
+export function parseSharedSpecifier(specifier: string): {
+  filename: string
+} {
+  return { filename: specifier.slice(SHARED_SPECIFIER_PREFIX.length) }
+}
+
+export function isSharedSpecifier(specifier: string): boolean {
+  return specifier.startsWith(SHARED_SPECIFIER_PREFIX)
+}
+
 /**
  * Split one route file. Returns `null` when there is nothing to split
  * (root route, no `createFileRoute` call, or none of the grouped nodes
@@ -541,6 +574,417 @@ export function splitRouteFile(opts: {
   const pkg = FRAMEWORK_PACKAGES[opts.target ?? 'react']
   const splitNodes = appliedGroups.flatMap(({ present }) => present)
 
+  // --- shared bindings ----------------------------------------------------
+  // Attribute every module-level local binding to the option groups that
+  // reference it (transitively through other local bindings). Bindings in
+  // 2+ groups are extracted into the shared virtual module.
+  const programBody = ast.program.body as unknown as Array<AstNode>
+  const allBindings = collectTopLevelBindings(programBody)
+  const routeName = routeCall.routeName
+  const candidates = new Map<string, TopLevelBinding>()
+  for (const [name, binding] of allBindings) {
+    if (name === routeName) continue
+    // The binding holding the options object (or the route call itself)
+    // can never move: the split surgery edits it in place.
+    if (
+      binding.statement.start! <= routeCall.options.start! &&
+      binding.statement.end! >= routeCall.options.end!
+    ) {
+      continue
+    }
+    candidates.set(name, binding)
+  }
+  const trackedNames = new Set([
+    ...candidates.keys(),
+    ...(routeName ? [routeName] : []),
+  ])
+
+  // Dependency graph + per-binding reference occurrences.
+  const bindingRefs = new Map<string, Array<ReferenceOccurrence>>()
+  const dependencies = new Map<string, Set<string>>()
+  for (const [name, binding] of candidates) {
+    const refs = collectBindingReferences(binding, trackedNames)
+    bindingRefs.set(name, refs)
+    dependencies.set(
+      name,
+      new Set(
+        refs
+          .map((ref) => ref.name)
+          .filter((dep) => dep !== name && candidates.has(dep)),
+      ),
+    )
+  }
+  const expandTransitively = (names: Iterable<string>): Set<string> => {
+    const expanded = new Set<string>()
+    const queue = [...names]
+    while (queue.length > 0) {
+      const name = queue.pop()!
+      if (expanded.has(name) || !candidates.has(name)) continue
+      expanded.add(name)
+      for (const dep of dependencies.get(name) ?? []) queue.push(dep)
+    }
+    return expanded
+  }
+
+  // Option property segments, attributed to a group index (-1 = stays in
+  // the reference module).
+  interface PropSegment {
+    group: number
+    node: AstNode
+    refs: Array<ReferenceOccurrence>
+  }
+  const propSegments: Array<PropSegment> = []
+  for (const prop of routeCall.options.properties) {
+    if (prop.type === 'SpreadElement') {
+      const node = prop.argument as unknown as AstNode
+      propSegments.push({
+        group: -1,
+        node,
+        refs: collectReferences(node, trackedNames),
+      })
+      continue
+    }
+    if (prop.type !== 'ObjectProperty' && prop.type !== 'ObjectMethod') {
+      continue
+    }
+    const key =
+      prop.type === 'ObjectProperty'
+        ? propertyKeyName(prop)
+        : prop.computed
+          ? undefined
+          : prop.key.type === 'Identifier'
+            ? prop.key.name
+            : prop.key.type === 'StringLiteral'
+              ? prop.key.value
+              : undefined
+    if (!key || key === 'codeSplitGroupings' || deleteNodes.has(key)) {
+      continue
+    }
+    const groupIndex = appliedGroups.findIndex(({ present }) =>
+      present.includes(key as SplitRouteIdentNode),
+    )
+    const isAppliedSplitProp =
+      groupIndex !== -1 &&
+      prop.type === 'ObjectProperty' &&
+      propsByKey.get(key) === prop
+    const node = (prop.type === 'ObjectProperty'
+      ? prop.value
+      : prop) as unknown as AstNode
+    propSegments.push({
+      group: isAppliedSplitProp ? groupIndex : -1,
+      node,
+      refs: collectReferences(node, trackedNames),
+    })
+  }
+
+  const groupsByBinding = new Map<string, Set<number>>()
+  for (const segment of propSegments) {
+    const direct = segment.refs.map((ref) => ref.name)
+    for (const name of expandTransitively(direct)) {
+      let groups = groupsByBinding.get(name)
+      if (!groups) groupsByBinding.set(name, (groups = new Set()))
+      groups.add(segment.group)
+    }
+  }
+
+  let shared = new Set(
+    [...groupsByBinding.entries()]
+      .filter(([, groups]) => groups.size >= 2)
+      .map(([name]) => name),
+  )
+  // Destructured siblings attributed to different groups share one
+  // initialization, so the whole declarator is shared even when no
+  // single sibling is in 2+ groups.
+  for (const binding of candidates.values()) {
+    if (binding.siblings.length < 2) continue
+    const union = new Set<number>()
+    for (const sibling of binding.siblings) {
+      for (const group of groupsByBinding.get(sibling) ?? []) {
+        union.add(group)
+      }
+    }
+    if (union.size >= 2) {
+      for (const sibling of binding.siblings) {
+        if (candidates.has(sibling)) shared.add(sibling)
+      }
+    }
+  }
+  // Destructured siblings share one initialization: all or none.
+  const expandSiblings = (set: Set<string>): Set<string> => {
+    const expanded = new Set(set)
+    for (const name of set) {
+      for (const sibling of candidates.get(name)?.siblings ?? []) {
+        if (candidates.has(sibling)) expanded.add(sibling)
+      }
+    }
+    return expanded
+  }
+  shared = expandSiblings(shared)
+
+  // Bindings that transitively depend on the route binding stay put
+  // (official behaviour): the shared module must not duplicate `Route`.
+  const dependsOnRoute = new Set<string>()
+  if (routeName) {
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const [name, refs] of bindingRefs) {
+        if (dependsOnRoute.has(name)) continue
+        if (
+          refs.some(
+            (ref) => ref.name === routeName || dependsOnRoute.has(ref.name),
+          )
+        ) {
+          dependsOnRoute.add(name)
+          changed = true
+        }
+      }
+    }
+  }
+  for (const name of [...shared]) {
+    if (dependsOnRoute.has(name)) {
+      for (const sibling of candidates.get(name)?.siblings ?? [name]) {
+        shared.delete(sibling)
+      }
+    }
+  }
+
+  // Other top-level statements (side effects, export-default expressions,
+  // ...) are retained in every module; their references decide what each
+  // module must import, but do not attribute bindings to groups.
+  const candidateStatements = new Set(
+    [...candidates.values()].map((binding) => binding.statement),
+  )
+  const otherSegments: Array<Array<ReferenceOccurrence>> = []
+  const exportSpecifierLocals = new Set<string>()
+  for (const stmt of programBody) {
+    if (stmt.type === 'ImportDeclaration') continue
+    if (stmt.type === 'ExportNamedDeclaration' && !stmt.declaration) {
+      for (const specifier of (stmt.specifiers as Array<AstNode>) ?? []) {
+        const local = specifier.local as AstNode | undefined
+        if (local?.type === 'Identifier') {
+          exportSpecifierLocals.add(local.name as string)
+        }
+      }
+      continue
+    }
+    if (candidateStatements.has(stmt)) continue
+    if (
+      routeCall.routeStatement &&
+      stmt.start === routeCall.routeStatement.start
+    ) {
+      continue
+    }
+    if (
+      stmt.type === 'TSTypeAliasDeclaration' ||
+      stmt.type === 'TSInterfaceDeclaration' ||
+      stmt.type === 'ExportAllDeclaration'
+    ) {
+      continue
+    }
+    otherSegments.push(collectReferences(stmt, trackedNames))
+  }
+
+  // Reference occurrences retained in each module, given a shared set.
+  // `group` is -1 for the reference module, else the split group index.
+  const retainedRefs = (
+    group: number,
+    sharedSet: Set<string>,
+    opts: { includeProps?: boolean } = {},
+  ): Array<ReferenceOccurrence> => {
+    const refs: Array<ReferenceOccurrence> = []
+    if (opts.includeProps ?? true) {
+      for (const segment of propSegments) {
+        if (segment.group === group) refs.push(...segment.refs)
+      }
+    }
+    const seenDeclarators = new Set<AstNode>()
+    for (const [name, binding] of candidates) {
+      if (sharedSet.has(name)) continue
+      const segmentKey = binding.declarator ?? binding.declaration
+      if (seenDeclarators.has(segmentKey)) continue
+      seenDeclarators.add(segmentKey)
+      refs.push(...(bindingRefs.get(name) ?? []))
+    }
+    for (const segment of otherSegments) refs.push(...segment)
+    return refs
+  }
+
+  // A shared binding reassigned by code that stays outside the shared
+  // module cannot be imported directly (imports are read-only). Such
+  // bindings live on a holder object instead — unless they are exported
+  // (a re-export could not stay live) or `const` (the write was already
+  // an error), in which case they are not extracted at all.
+  let holderNames = new Set<string>()
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const sharedSizeBefore = shared.size
+    const writtenOutside = new Set<string>()
+    for (let group = -1; group < appliedGroups.length; group++) {
+      for (const ref of retainedRefs(group, shared)) {
+        if (ref.write && shared.has(ref.name)) writtenOutside.add(ref.name)
+      }
+    }
+    const unshare = new Set<string>()
+    holderNames = new Set()
+    for (const name of writtenOutside) {
+      const binding = candidates.get(name)!
+      const isConst =
+        binding.kind === 'variable' && binding.declaration.kind === 'const'
+      if (binding.exported || isConst || binding.kind === 'enum') {
+        for (const sibling of binding.siblings) unshare.add(sibling)
+      } else {
+        holderNames.add(name)
+      }
+    }
+    // A shared binding whose dependency is not shared would dangle in
+    // the shared module; unshare dependents until the set is closed.
+    let changed = true
+    for (const name of unshare) shared.delete(name)
+    while (changed) {
+      changed = false
+      for (const name of [...shared]) {
+        const deps = dependencies.get(name) ?? new Set()
+        const dangling =
+          [...deps].some(
+            (dep) =>
+              !shared.has(dep) && !candidates.get(name)?.siblings.includes(dep),
+          ) ||
+          // References a local binding that can never move (the options
+          // object): the shared module would not have it.
+          (bindingRefs.get(name) ?? []).some(
+            (ref) =>
+              allBindings.has(ref.name) &&
+              !candidates.has(ref.name) &&
+              ref.name !== routeName,
+          )
+        if (dangling) {
+          for (const sibling of candidates.get(name)?.siblings ?? [name]) {
+            if (shared.delete(sibling)) changed = true
+          }
+        }
+      }
+    }
+    holderNames = new Set([...holderNames].filter((name) => shared.has(name)))
+    if (shared.size === sharedSizeBefore) break
+  }
+  const sharedBindings = [...candidates.keys()].filter((name) =>
+    shared.has(name),
+  )
+  const holderName = ((): string => {
+    let name = '$$sharedState'
+    while (allBindings.has(name) || trackedNames.has(name)) name += '$'
+    return name
+  })()
+
+  const holderRewrite = (ref: ReferenceOccurrence): Edit => ({
+    start: ref.start,
+    end: ref.end,
+    text: ref.shorthand
+      ? `${ref.name}: ${holderName}.${ref.name}`
+      : `${holderName}.${ref.name}`,
+  })
+  const holderEditsFor = (refs: Array<ReferenceOccurrence>): Array<Edit> =>
+    refs.filter((ref) => holderNames.has(ref.name)).map(holderRewrite)
+
+  // Edits removing shared declarations from a module that retains the
+  // rest of the file (reference and virtual modules alike).
+  const sharedRemovalEdits = (): Array<Edit> => {
+    const edits: Array<Edit> = []
+    const handledStatements = new Set<AstNode>()
+    for (const name of sharedBindings) {
+      const binding = candidates.get(name)!
+      if (handledStatements.has(binding.statement)) continue
+      handledStatements.add(binding.statement)
+      if (binding.kind !== 'variable') {
+        edits.push({
+          start: binding.statement.start!,
+          end: binding.statement.end!,
+          text: '',
+        })
+        continue
+      }
+      const declarators = binding.declaration.declarations as Array<AstNode>
+      const isSharedDeclarator = (declarator: AstNode): boolean => {
+        const siblings =
+          [...candidates.values()].find(
+            (candidate) => candidate.declarator === declarator,
+          )?.siblings ?? []
+        return siblings.length > 0 && siblings.every((s) => shared.has(s))
+      }
+      if (declarators.every(isSharedDeclarator)) {
+        edits.push({
+          start: binding.statement.start!,
+          end: binding.statement.end!,
+          text: '',
+        })
+        continue
+      }
+      declarators.forEach((declarator, index) => {
+        if (!isSharedDeclarator(declarator)) return
+        if (index < declarators.length - 1) {
+          edits.push({
+            start: declarator.start!,
+            end: declarators[index + 1]!.start!,
+            text: '',
+          })
+        } else {
+          edits.push({
+            start: declarators[index - 1]!.end!,
+            end: declarator.end!,
+            text: '',
+          })
+        }
+      })
+    }
+    return edits
+  }
+
+  // Import line a module needs from the shared module, given the
+  // references it retains. `reexport` adds live re-exports of
+  // user-exported shared bindings (reference module only).
+  const sharedImportLine = (
+    group: number,
+    opts: { reexport?: boolean } = {},
+  ): string => {
+    if (sharedBindings.length === 0) return ''
+    const refs = retainedRefs(group, shared)
+    const needed = new Set(
+      refs
+        .map((ref) => ref.name)
+        .filter((name) => shared.has(name) && !holderNames.has(name)),
+    )
+    for (const local of exportSpecifierLocals) {
+      if (shared.has(local) && !holderNames.has(local)) needed.add(local)
+    }
+    const needsHolder = refs.some((ref) => holderNames.has(ref.name))
+    const importNames = sharedBindings.filter((name) => needed.has(name))
+    if (needsHolder) importNames.push(holderName)
+    const specifier = JSON.stringify(sharedSpecifier(filename))
+    let line =
+      importNames.length > 0
+        ? `import { ${importNames.join(', ')} } from ${specifier}\n`
+        : ''
+    if (opts.reexport) {
+      const reexported = sharedBindings.filter((name) => {
+        const binding = candidates.get(name)!
+        return (
+          binding.exported &&
+          !holderNames.has(name) &&
+          !exportSpecifierLocals.has(name)
+        )
+      })
+      const alreadyImported = reexported.filter((name) => needed.has(name))
+      const notImported = reexported.filter((name) => !needed.has(name))
+      if (alreadyImported.length > 0) {
+        line += `export { ${alreadyImported.join(', ')} }\n`
+      }
+      if (notImported.length > 0) {
+        line += `export { ${notImported.join(', ')} } from ${specifier}\n`
+      }
+    }
+    return line
+  }
+
   // --- reference module -------------------------------------------------
   const referenceEdits: Array<Edit> = []
   const importerDecls: Array<string> = []
@@ -603,25 +1047,53 @@ export function splitRouteFile(opts: {
     const lastComment = first?.leadingComments?.at(-1)
     if (lastComment) insertAt = lastComment.end
   }
-  if (strategiesUsed.size > 0) {
+  referenceEdits.push(...sharedRemovalEdits())
+  // Holder rewrites in code the reference retains; drop any that fall
+  // inside a range another edit already removes/replaces (duplicate or
+  // deleted props).
+  const removalRanges = referenceEdits.filter((edit) => edit.end > edit.start)
+  referenceEdits.push(
+    ...holderEditsFor(retainedRefs(-1, shared)).filter(
+      (edit) =>
+        !removalRanges.some(
+          (range) => edit.start >= range.start && edit.end <= range.end,
+        ),
+    ),
+  )
+  const referenceInsert =
+    (strategiesUsed.size > 0
+      ? `import { ${[...strategiesUsed].join(', ')} } from ${JSON.stringify(pkg)}\n` +
+        importerDecls.join('\n') +
+        '\n'
+      : '') + sharedImportLine(-1, { reexport: true })
+  if (referenceInsert) {
     referenceEdits.push({
       start: insertAt,
       end: insertAt,
-      text:
-        `import { ${[...strategiesUsed].join(', ')} } from ${JSON.stringify(pkg)}\n` +
-        importerDecls.join('\n') +
-        '\n',
+      text: referenceInsert,
     })
   }
   const reference = applyEdits(code, referenceEdits)
 
   // --- virtual modules ----------------------------------------------------
   const virtuals = new Map<string, string>()
-  for (const { present } of appliedGroups) {
+  for (const [groupIndex, { present }] of appliedGroups.entries()) {
     const exports = present
       .map((node) => {
         const prop = propsByKey.get(node)!
-        const valueSource = code.slice(prop.value.start!, prop.value.end!)
+        const segment = propSegments.find(
+          (candidate) =>
+            candidate.group === groupIndex &&
+            candidate.node.start === prop.value.start,
+        )
+        const valueSource = applyEdits(
+          code.slice(prop.value.start!, prop.value.end!),
+          holderEditsFor(segment?.refs ?? []).map((edit) => ({
+            start: edit.start - prop.value.start!,
+            end: edit.end - prop.value.start!,
+            text: edit.text,
+          })),
+        )
         return `export const ${node} = ${valueSource}`
       })
       .join('\n')
@@ -667,33 +1139,36 @@ export function splitRouteFile(opts: {
         .split('/')
         .filter((segment) => segment && !segment.startsWith('_'))
         .join('/')
-    const routeImportEdits: Array<Edit> = !referencesRoute
-      ? []
+    const routeImportText = !referencesRoute
+      ? ''
       : routeCall.routeId
-        ? [
-            {
-              start: insertAt,
-              end: insertAt,
-              text:
-                `\nimport { getRouteApi as $$getRouteApi } from ${JSON.stringify(pkg)}\n` +
-                `const ${routeCall.routeName} = Object.assign($$getRouteApi(${JSON.stringify(routeCall.routeId)}), { fullPath: ${JSON.stringify(fullPath)} })\n`,
-            },
-          ]
-        : [
-            {
-              start: insertAt,
-              end: insertAt,
-              text: `\nimport { ${routeCall.routeName} } from ${JSON.stringify(filename)}\n`,
-            },
-          ]
+        ? `\nimport { getRouteApi as $$getRouteApi } from ${JSON.stringify(pkg)}\n` +
+          `const ${routeCall.routeName} = Object.assign($$getRouteApi(${JSON.stringify(routeCall.routeId)}), { fullPath: ${JSON.stringify(fullPath)} })\n`
+        : `\nimport { ${routeCall.routeName} } from ${JSON.stringify(filename)}\n`
+    const virtualInsert = routeImportText + sharedImportLine(groupIndex)
+    const virtualEdits: Array<Edit> = [
+      ...specifierEdits,
+      ...sharedRemovalEdits(),
+      // Holder rewrites outside the route statement (split prop values
+      // are rewritten in the exports slice above).
+      ...holderEditsFor(
+        retainedRefs(groupIndex, shared, { includeProps: false }),
+      ),
+    ]
+    if (virtualInsert) {
+      virtualEdits.push({
+        start: insertAt,
+        end: insertAt,
+        text: virtualInsert,
+      })
+    }
     let virtual: string
     if (routeCall.routeStatement) {
       // Replace the whole `export const Route = createFileRoute(...)({...})`
       // statement with plain exports of the split nodes; every other
       // declaration/import stays and is tree-shaken as needed.
       virtual = applyEdits(code, [
-        ...specifierEdits,
-        ...routeImportEdits,
+        ...virtualEdits,
         {
           start: routeCall.routeStatement.start,
           end: routeCall.routeStatement.end,
@@ -701,10 +1176,102 @@ export function splitRouteFile(opts: {
         },
       ])
     } else {
-      virtual = `${applyEdits(code, specifierEdits)}\n${exports}\n`
+      virtual = `${applyEdits(code, virtualEdits)}\n${exports}\n`
     }
     virtuals.set(splitSpecifier(filename, present), virtual)
   }
 
-  return { reference, virtuals, splitNodes, routeId: routeCall.routeId }
+  // --- shared module --------------------------------------------------------
+  if (sharedBindings.length > 0) {
+    const dir = path.dirname(filename)
+    const parts: Array<string> = []
+    if (insertAt > 0) parts.push(code.slice(0, insertAt))
+    for (const stmt of programBody) {
+      if (stmt.type !== 'ImportDeclaration') continue
+      const source = stmt.source as AstNode
+      const sourceValue = source.value as string
+      const rewritten =
+        sourceValue.startsWith('./') || sourceValue.startsWith('../')
+          ? applyEdits(code.slice(stmt.start!, stmt.end!), [
+              {
+                start: source.start! - stmt.start!,
+                end: source.end! - stmt.start!,
+                text: JSON.stringify(path.resolve(dir, sourceValue)),
+              },
+            ])
+          : code.slice(stmt.start!, stmt.end!)
+      parts.push(rewritten)
+    }
+    if (holderNames.size > 0) {
+      parts.push(`export const ${holderName} = {}`)
+    }
+    const emittedDeclarators = new Set<AstNode>()
+    for (const name of sharedBindings) {
+      const binding = candidates.get(name)!
+      const segmentKey = binding.declarator ?? binding.declaration
+      if (emittedDeclarators.has(segmentKey)) continue
+      emittedDeclarators.add(segmentKey)
+      // Holder rewrites inside the declaration itself, except pattern
+      // defaults referencing a destructured sibling (the local binding
+      // is still the correct read at that point; the holder is assigned
+      // right after).
+      const segmentRefs = (bindingRefs.get(name) ?? []).filter(
+        (ref) =>
+          !(
+            binding.declarator &&
+            ref.start >= (binding.declarator.id as AstNode).start! &&
+            ref.end <= (binding.declarator.id as AstNode).end!
+          ),
+      )
+      const sliceWithHolder = (node: AstNode): string =>
+        applyEdits(
+          code.slice(node.start!, node.end!),
+          holderEditsFor(segmentRefs)
+            .filter(
+              (edit) => edit.start >= node.start! && edit.end <= node.end!,
+            )
+            .map((edit) => ({
+              start: edit.start - node.start!,
+              end: edit.end - node.start!,
+              text: edit.text,
+            })),
+        )
+      if (binding.kind === 'variable') {
+        const declarator = binding.declarator!
+        const kind = binding.declaration.kind as string
+        const holderSiblings = binding.siblings.filter((sibling) =>
+          holderNames.has(sibling),
+        )
+        const plainSiblings = binding.siblings.filter(
+          (sibling) => !holderNames.has(sibling),
+        )
+        if (holderSiblings.length === 0) {
+          parts.push(`export ${kind} ${sliceWithHolder(declarator)}`)
+        } else {
+          parts.push(`${kind} ${sliceWithHolder(declarator)}`)
+          for (const sibling of holderSiblings) {
+            parts.push(`${holderName}.${sibling} = ${sibling}`)
+          }
+          if (plainSiblings.length > 0) {
+            parts.push(`export { ${plainSiblings.join(', ')} }`)
+          }
+        }
+      } else if (holderNames.has(name)) {
+        parts.push(
+          `${holderName}.${name} = ${sliceWithHolder(binding.declaration)}`,
+        )
+      } else {
+        parts.push(`export ${sliceWithHolder(binding.declaration)}`)
+      }
+    }
+    virtuals.set(sharedSpecifier(filename), parts.join('\n') + '\n')
+  }
+
+  return {
+    reference,
+    virtuals,
+    splitNodes,
+    sharedBindings,
+    routeId: routeCall.routeId,
+  }
 }

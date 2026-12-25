@@ -12,8 +12,11 @@ import {
   type Config,
 } from '@tanstack/router-generator'
 import {
+  SHARED_SPECIFIER_PREFIX,
   SPLIT_NAMESPACE,
   SPLIT_SPECIFIER_PREFIX,
+  isSharedSpecifier,
+  parseSharedSpecifier,
   parseSplitSpecifier,
   splitRouteFile,
   type CodeSplittingOptions,
@@ -425,38 +428,60 @@ export function tanstackRouter(
               : 'js'
 
       build.onResolve(
-        { filter: new RegExp(`^${SPLIT_SPECIFIER_PREFIX}`) },
+        {
+          filter: new RegExp(
+            `^(${SPLIT_SPECIFIER_PREFIX}|${SHARED_SPECIFIER_PREFIX})`,
+          ),
+        },
         (args) => ({ path: args.path, namespace: SPLIT_NAMESPACE }),
       )
 
       build.onLoad(
         { filter: /.*/, namespace: SPLIT_NAMESPACE },
         async (args) => {
+          const filename = isSharedSpecifier(args.path)
+            ? parseSharedSpecifier(args.path).filename
+            : parseSplitSpecifier(args.path).filename
           let contents = virtualModules.get(args.path)
           if (contents === undefined) {
             // The reference module normally registers its virtuals first;
             // regenerate from disk if this build reached the virtual
             // module first (e.g. a stale importer from a previous build).
-            const { filename, group } = parseSplitSpecifier(args.path)
+            // Regenerate with the original options so shared-bindings
+            // attribution matches the reference module exactly.
             const code = readFileSync(filename, 'utf8')
             const result = splitRouteFile({
               code,
               filename,
               target: resolved.config.target,
-              codeSplittingOptions: {
-                ...resolved.codeSplittingOptions,
-                defaultBehavior: [group],
-                splitBehavior: undefined,
-              },
+              codeSplittingOptions: resolved.codeSplittingOptions,
             })
             contents = result?.virtuals.get(args.path)
+            if (contents === undefined && !isSharedSpecifier(args.path)) {
+              const { group } = parseSplitSpecifier(args.path)
+              const fallback = splitRouteFile({
+                code,
+                filename,
+                target: resolved.config.target,
+                codeSplittingOptions: {
+                  ...resolved.codeSplittingOptions,
+                  defaultBehavior: [group],
+                  splitBehavior: undefined,
+                },
+              })
+              contents = fallback?.virtuals.get(args.path)
+            }
             if (contents === undefined) {
               throw new Error(
                 `bun-plugin-tanstack-router: could not produce split module ${args.path}`,
               )
             }
+            if (result) {
+              for (const [specifier, virtual] of result.virtuals) {
+                virtualModules.set(specifier, virtual)
+              }
+            }
           }
-          const { filename } = parseSplitSpecifier(args.path)
           return {
             contents,
             loader: loaderFor(filename),

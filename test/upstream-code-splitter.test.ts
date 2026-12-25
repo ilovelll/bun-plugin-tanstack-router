@@ -259,12 +259,22 @@ describe('upstream detect-route-codesplit-groupings cases', () => {
   })
 })
 
-describe('known intentional differences (upstream shared bindings)', () => {
+describe('upstream shared bindings', () => {
   // Upstream extracts module-level bindings shared between split and
-  // non-split options into a ?tsr-shared module (shared-bindings-helpers,
-  // code-splitter-scope/module-state tests). This plugin does not (documented
-  // in README); a shared mutable binding is initialised per chunk.
-  test.skip('shared mutable binding initialised once across chunks', () => {})
+  // non-split options into a ?tsr-shared module; we do the same with a
+  // bun-tsr-shared: virtual module. Full adapted suite:
+  // test/shared-bindings.test.ts.
+  test('shared mutable binding initialised once across chunks', () => {
+    const r = split(
+      `${head}const store = { n: 0 }
+export const Route = createFileRoute('/posts')({
+  loader: () => store.n,
+  component: () => <div>{store.n}</div>,
+})`,
+    )!
+    expect(r.sharedBindings).toEqual(['store'])
+    expect(r.reference).not.toContain('const store')
+  })
   // Upstream addHmr injects an import.meta.hot.accept boundary into
   // route files; Bun's dev server speaks the same API, so we inject
   // the same literal boundary (see test/hmr.test.ts for the plugin

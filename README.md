@@ -15,9 +15,10 @@ inference — is identical to what the Vite plugin produces. Only the host
 integration is Bun-specific.
 
 > **Status: early.** Route tree generation, watch mode, automatic code
-> splitting and the full file-routing type experience work today. See
+> splitting (including shared bindings), HMR and the full file-routing
+> type experience work today. See
 > [Differences from the Vite plugin](#differences-from-the-vite-plugin)
-> for what is still missing (mainly HMR).
+> for the remaining narrow gaps.
 
 ## Install
 
@@ -118,6 +119,18 @@ control, `deleteNodes` to strip route options, and an inline
 `codeSplitGroupings` option in a route file, which wins over both.
 `loader` and `pendingComponent` can be split too by including them in a
 grouping (`loader` uses `lazyFn`). Nodes in the same group share a chunk.
+
+Module-level bindings shared between split and non-split options (or
+between two split groups) are extracted into a shared chunk, like the
+official plugin's `?tsr-shared=1` module, so a shared mutable singleton
+is initialised exactly once and mutations from `beforeLoad`/`loader`
+are visible in the lazily loaded component. This includes transitive
+dependencies, destructured declarations (extracted whole), classes and
+mutually recursive helpers. A shared `let` that code outside the shared
+chunk reassigns directly lives on an exported holder object (imports
+are read-only). Bindings that depend on the `Route` binding itself are
+not extracted — same as upstream; split code gets `Route` back via
+`getRouteApi(routeId)`.
 
 ### Dev server + HMR
 
@@ -277,15 +290,18 @@ with `bunx playwright install chromium`.
   removing a route file regenerates the tree and re-renders with a
   fresh router (state resets, no page reload); the official plugin
   patches route options in place and preserves slightly more.
-- **Automatic code splitting works, with one caveat.** Split nodes are
-  transformed the same way as the official plugin, but module-level
-  bindings shared between split and non-split options are not extracted
-  into a shared chunk, so a shared _mutable_ module-level binding would
-  be initialised once per chunk instead of once overall. Shared imports
-  are deduplicated by the bundler as usual. References to the route
-  itself from split code (`Route.useSearch()`, `Route.useParams()`,
-  `Route.fullPath`, ...) are handled: the binding is recreated in the
-  split chunk via `getRouteApi(routeId)`.
+- **Automatic code splitting works, including shared bindings.** Split
+  nodes are transformed the same way as the official plugin, and
+  module-level bindings shared between split and non-split options are
+  extracted into a shared chunk so they initialise once. References to
+  the route itself from split code (`Route.useSearch()`,
+  `Route.useParams()`, `Route.fullPath`, ...) are handled: the binding
+  is recreated in the split chunk via `getRouteApi(routeId)`. Remaining
+  narrow gaps: a shared binding that is both exported and reassigned
+  from outside the shared chunk is not extracted (a live re-export of a
+  holder-backed binding is not possible), and object-form loaders
+  (`loader: { handler, staleReloadMode }`) split as a whole instead of
+  by handler.
 - **Route tree generation is identical.** Same generator, same options,
   same `tsr.config.json`, same route-file scaffolding. Switching a project
   between Vite and Bun does not change the generated file.
@@ -296,13 +312,13 @@ with `bunx playwright install chromium`.
 
 ## Roadmap
 
-1. ~~**`autoCodeSplitting`**~~ — done (see above). Remaining gap: shared
-   module-level bindings are not extracted into a shared chunk.
+1. ~~**`autoCodeSplitting`**~~ — done, including shared-bindings
+   extraction into a shared chunk (see above).
 2. ~~**Dev ergonomics / HMR**~~ — done: `Bun.serve` HTML entry +
    `bunfig.toml` plugin + injected accept boundaries. Remaining gap:
    route add/remove resets state (fresh router) instead of patching
    route options in place like the official plugin.
-3. **Shared-bindings extraction** — see the code-splitting caveat above.
+3. ~~**Shared-bindings extraction**~~ — done (see above).
 
 ## Tests
 
