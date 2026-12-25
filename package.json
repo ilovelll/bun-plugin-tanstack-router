@@ -1,6 +1,6 @@
 {
   "name": "bun-plugin-tanstack-router",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "TanStack Router file-based routing for Bun, without Vite. Generates the route tree with @tanstack/router-generator from a native Bun plugin.",
   "type": "module",
   "license": "MIT",
