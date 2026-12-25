@@ -192,6 +192,14 @@ bun run example:typecheck   # tsc --noEmit
 2. **Dev ergonomics** — tighter integration helpers for `Bun.serve`-based
    dev servers (rebuild-on-route-change without boilerplate).
 
+## Tests
+
+`bun test` — includes cases adapted from the upstream TanStack Router test
+suite (`packages/router-plugin` and `packages/router-generator` tests:
+code-splitter fixtures, delete-nodes, code-split groupings detection, config
+resolution and generator file conventions), rewritten against this plugin's
+API. Upstream is MIT licensed; thanks to the TanStack team.
+
 ## License
 
 [MIT](./LICENSE) © johny.li

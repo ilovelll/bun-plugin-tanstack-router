@@ -158,6 +158,8 @@ function propertyKeyName(prop: ObjectProperty): string | undefined {
 
 interface RouteCall {
   routeId: string
+  /** Root routes are never split, but deleteNodes still applies to them. */
+  isRoot?: boolean
   options: ObjectExpression
   /** Range of the whole `export const Route = ...` statement, if exported that way. */
   routeStatement?: { start: number; end: number }
@@ -188,21 +190,42 @@ function findRouteCall(ast: File): RouteCall | undefined {
     if (n.type === 'CallExpression') {
       const call = node as CallExpression
       const callee = call.callee
+      const resolveOptions = (arg: unknown) =>
+        (arg as { type?: string })?.type === 'ObjectExpression'
+          ? (arg as ObjectExpression)
+          : (arg as { type?: string; name?: string })?.type === 'Identifier'
+            ? objectBindings.get((arg as { name: string }).name)
+            : undefined
       if (
         callee.type === 'CallExpression' &&
         callee.callee.type === 'Identifier' &&
-        callee.callee.name === 'createFileRoute'
+        (callee.callee.name === 'createFileRoute' ||
+          callee.callee.name === 'createRootRouteWithContext')
       ) {
         const idArg = callee.arguments[0]
-        const optionsArg = call.arguments[0]
-        const options =
-          optionsArg?.type === 'ObjectExpression'
-            ? optionsArg
-            : optionsArg?.type === 'Identifier'
-              ? objectBindings.get(optionsArg.name)
-              : undefined
-        if (options && idArg?.type === 'StringLiteral') {
-          found = { routeId: idArg.value, options, routeStatement: statement }
+        const options = resolveOptions(call.arguments[0])
+        if (options) {
+          found = {
+            routeId: idArg?.type === 'StringLiteral' ? idArg.value : '',
+            isRoot: callee.callee.name !== 'createFileRoute',
+            options,
+            routeStatement: statement,
+          }
+          return
+        }
+      }
+      if (
+        callee.type === 'Identifier' &&
+        (callee.name === 'createFileRoute' || callee.name === 'createRootRoute')
+      ) {
+        const options = resolveOptions(call.arguments[0])
+        if (options) {
+          found = {
+            routeId: '',
+            isRoot: callee.name === 'createRootRoute',
+            options,
+            routeStatement: statement,
+          }
           return
         }
       }
@@ -230,13 +253,25 @@ function readInlineGroupings(
   for (const prop of options.properties) {
     if (prop.type !== 'ObjectProperty') continue
     if (propertyKeyName(prop) !== 'codeSplitGroupings') continue
-    if (prop.value.type !== 'ArrayExpression') return undefined
+    if (prop.value.type !== 'ArrayExpression') {
+      throw new Error(
+        "bun-plugin-tanstack-router: codeSplitGroupings must be an inline array of arrays, e.g. [['component']]",
+      )
+    }
     const groupings: CodeSplitGroupings = []
     for (const group of prop.value.elements) {
-      if (group?.type !== 'ArrayExpression') return undefined
+      if (group?.type !== 'ArrayExpression') {
+        throw new Error(
+          "bun-plugin-tanstack-router: codeSplitGroupings must be an array of arrays, e.g. [['component']]",
+        )
+      }
       const nodes: Array<SplitRouteIdentNode> = []
       for (const el of group.elements) {
-        if (el?.type !== 'StringLiteral') return undefined
+        if (el?.type !== 'StringLiteral') {
+          throw new Error(
+            'bun-plugin-tanstack-router: codeSplitGroupings entries must be string literals',
+          )
+        }
         if (
           !(splitRouteIdentNodes as ReadonlyArray<string>).includes(el.value)
         ) {
@@ -292,7 +327,14 @@ export function splitRouteFile(opts: {
   codeSplittingOptions?: CodeSplittingOptions
 }): SplitRouteFileResult | null {
   const { code, filename } = opts
-  if (!code.includes('createFileRoute')) return null
+  if (
+    !code.includes('createFileRoute') &&
+    !(
+      opts.codeSplittingOptions?.deleteNodes?.length &&
+      code.includes('createRootRoute')
+    )
+  )
+    return null
 
   let ast: File
   try {
@@ -304,21 +346,26 @@ export function splitRouteFile(opts: {
   const routeCall = findRouteCall(ast)
   if (!routeCall) return null
 
-  const groupings =
-    readInlineGroupings(routeCall.options) ??
-    opts.codeSplittingOptions?.splitBehavior?.({
-      routeId: routeCall.routeId,
-    }) ??
-    opts.codeSplittingOptions?.defaultBehavior ??
-    defaultCodeSplitGroupings
+  const groupings = routeCall.isRoot
+    ? []
+    : (readInlineGroupings(routeCall.options) ??
+      opts.codeSplittingOptions?.splitBehavior?.({
+        routeId: routeCall.routeId,
+      }) ??
+      opts.codeSplittingOptions?.defaultBehavior ??
+      defaultCodeSplitGroupings)
 
   const deleteNodes = new Set(opts.codeSplittingOptions?.deleteNodes ?? [])
 
   const propsByKey = new Map<string, ObjectProperty>()
+  const duplicateProps: Array<ObjectProperty> = []
   for (const prop of routeCall.options.properties) {
     if (prop.type !== 'ObjectProperty') continue
     const key = propertyKeyName(prop)
-    if (key) propsByKey.set(key, prop)
+    if (!key) continue
+    const previous = propsByKey.get(key)
+    if (previous) duplicateProps.push(previous)
+    propsByKey.set(key, prop)
   }
 
   // Resolve which groups actually apply to this file.
@@ -332,7 +379,13 @@ export function splitRouteFile(opts: {
       return (
         prop !== undefined &&
         !deleteNodes.has(node) &&
-        !(prop.value.type === 'Identifier' && prop.value.name === 'undefined')
+        !(
+          (prop.value.type === 'Identifier' &&
+            prop.value.name === 'undefined') ||
+          (prop.value.type === 'BooleanLiteral' &&
+            prop.value.value === false) ||
+          prop.value.type === 'NullLiteral'
+        )
       )
     })
     if (present.length > 0) appliedGroups.push({ group, present })
@@ -365,6 +418,15 @@ export function splitRouteFile(opts: {
       void group
     }
   }
+  for (const prop of duplicateProps) {
+    const key = propertyKeyName(prop)!
+    if (
+      splitNodes.includes(key as SplitRouteIdentNode) ||
+      deleteNodes.has(key)
+    ) {
+      referenceEdits.push({ start: prop.start!, end: prop.end!, text: '' })
+    }
+  }
   for (const key of deleteNodes) {
     const prop = propsByKey.get(key)
     if (prop)
@@ -379,9 +441,28 @@ export function splitRouteFile(opts: {
     })
   }
   if (strategiesUsed.size > 0) {
+    // Keep directive prologue ('use client') and leading pragma comments
+    // (@jsxImportSource) in effect: generated imports go after them.
+    let insertAt = 0
+    for (const directive of ast.program.directives ?? []) {
+      insertAt = Math.max(insertAt, directive.end!)
+    }
+    for (const stmt of ast.program.body) {
+      const isDirective =
+        stmt.type === 'ExpressionStatement' &&
+        stmt.expression.type === 'StringLiteral'
+      if (isDirective) insertAt = stmt.end!
+      else break
+    }
+    if (insertAt === 0) {
+      const first = ast.program.body[0] as
+        { leadingComments?: Array<{ end: number }> } | undefined
+      const lastComment = first?.leadingComments?.at(-1)
+      if (lastComment) insertAt = lastComment.end
+    }
     referenceEdits.push({
-      start: 0,
-      end: 0,
+      start: insertAt,
+      end: insertAt,
       text:
         `import { ${[...strategiesUsed].join(', ')} } from ${JSON.stringify(pkg)}\n` +
         importerDecls.join('\n') +
