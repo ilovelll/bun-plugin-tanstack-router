@@ -452,8 +452,9 @@ export const Route = createFileRoute('/')({
     )!
     expect(r.sharedBindings).toEqual(['count'])
     const shared = r.virtuals.get(sharedSpecifier(file))!
-    expect(shared).toContain('export const $$sharedState = {}')
-    expect(shared).toContain('$$sharedState.count = count')
+    expect(shared).toContain(
+      'export const $$sharedState = { get count() { return count }, set count(value) { count = value } }',
+    )
     expect(r.reference).toContain('++$$sharedState.count')
     const virtual = r.virtuals.get(splitSpecifier(file, ['component']))!
     expect(virtual).toContain('{$$sharedState.count}')
@@ -580,4 +581,184 @@ console.log(
     // sees both mutations and a single shared initialization.
     expect(stdout.replace(/<!--[^>]*-->/g, '').trim()).toBe('<p>2/2/1</p>')
   }, 30_000)
+})
+
+describe('official-plugin audit alignment', () => {
+  // Cases where @tanstack/router-plugin 1.170.3 computeSharedBindings /
+  // compilers double-initialise, drop exports, or emit broken code.
+  // We align with its correct behaviour and keep the better behaviour
+  // where it is defective (see README "Differences").
+
+  test('method, spread and computed options attribute to the reference group', () => {
+    for (const options of [
+      `loader() { return s.n }, component: () => <div>{s.n}</div>`,
+      `...{ loader: () => s.n }, component: () => <div>{s.n}</div>`,
+      `[k]: () => s.n, component: () => <div>{s.n}</div>`,
+      `component() { return <div>{s.n}</div> }, errorComponent: () => <div>{s.n}</div>`,
+    ]) {
+      const r = split(
+        `${head}const s = { n: 0 }\nconst k = 'loader'\nexport const Route = createFileRoute('/')({ ${options} })`,
+      )!
+      expect(r.sharedBindings).toEqual(['s'])
+    }
+  })
+
+  test('export { x as y } shared binding keeps its export', () => {
+    const r = split(
+      `${head}const s = { n: 0 }\nexport { s as store }\nexport const Route = createFileRoute('/')({ loader: () => s.n, component: () => <div>{s.n}</div> })`,
+    )!
+    expect(r.sharedBindings).toEqual(['s'])
+    expect(r.reference).toContain('export { s as store }')
+    expect(r.reference).toContain('import { s } from "bun-tsr-shared:')
+  })
+
+  test('export default function/class shared binding keeps default export', () => {
+    for (const decl of [
+      `export default function helper() { return 1 }`,
+      `export default class Counter { n = 1 }`,
+    ]) {
+      const name = decl.includes('helper') ? 'helper' : 'Counter'
+      const use = name === 'helper' ? 'helper()' : 'new Counter().n'
+      const r = split(
+        `${head}${decl}\nexport const Route = createFileRoute('/')({ loader: () => ${use}, component: () => <div>{${use}}</div> })`,
+      )!
+      expect(r.sharedBindings).toEqual([name])
+      expect(r.reference).toContain(`export { ${name} as default } from`)
+      expect(r.reference).not.toContain(`export { ${name} }`)
+    }
+  })
+
+  test('enum shared binding is extracted once', () => {
+    const r = split(
+      `${head}enum E { A = 1 }\nexport const Route = createFileRoute('/')({ loader: () => E.A, component: () => <div>{E.A}</div> })`,
+    )!
+    expect(r.sharedBindings).toEqual(['E'])
+    expect(
+      sharedModule(
+        `${head}enum E { A = 1 }\nexport const Route = createFileRoute('/')({ loader: () => E.A, component: () => <div>{E.A}</div> })`,
+      ),
+    ).toContain('export enum E')
+  })
+
+  test('type declarations used by shared bindings are copied to shared module', () => {
+    const shared = sharedModule(
+      `${head}type T = { n: number }\nconst s: T = { n: 0 }\nexport const Route = createFileRoute('/')({ loader: () => s.n, component: () => <div>{s.n}</div> })`,
+    )!
+    expect(shared).toContain('type T = { n: number }')
+    expect(shared).toContain('export const s: T')
+  })
+
+  test('top-level side effects run in the reference only, not again in virtual', () => {
+    const r = split(
+      `${head}import { register } from './reg'\nregister()\nconst s = { n: 0 }\ns.n++\nexport const Route = createFileRoute('/')({ component: () => <div>{s.n}</div> })`,
+    )!
+    // `s` is shared between the side effect (reference) and component.
+    expect(r.sharedBindings).toEqual(['s'])
+    expect(r.reference).toContain('register()')
+    expect(r.reference).toContain('s.n++')
+    const virtual = [...r.virtuals.values()][0]!
+    expect(virtual).not.toContain('register()')
+    expect(virtual).not.toContain('s.n++')
+  })
+
+  test('exported helper dependency is shared with split component', () => {
+    const r = split(
+      `${head}const s = { n: 0 }\nexport function getS() { return s.n }\nexport const Route = createFileRoute('/')({ component: () => <div>{s.n}</div> })`,
+    )!
+    expect(r.sharedBindings).toEqual(['s'])
+  })
+
+  test('exported split identifier that depends on Route is not split', () => {
+    const r = split(
+      `${head}export function Page() { const search = Route.useSearch(); return <div>{String(search)}</div> }\nexport const Route = createFileRoute('/')({ component: Page, errorComponent: () => <div>e</div> })`,
+    )!
+    expect(r.splitNodes).toEqual(['errorComponent'])
+    expect(r.reference).toContain('component: Page')
+    expect(r.reference).toContain('export function Page')
+  })
+
+  test('shared import is narrowed like official DCE: dead declarations do not pull shared chunk', () => {
+    const r = split(
+      `${head}const s = { n: 0 }\nfunction Page() { return <div>{s.n}</div> }\nexport const Route = createFileRoute('/')({ component: Page, errorComponent: () => <div>{s.n}</div> })`,
+    )!
+    expect(r.sharedBindings).toEqual(['s'])
+    // Only the two virtual modules need `s`; the reference must not
+    // statically import the shared chunk for the dead Page copy.
+    expect(r.reference).not.toContain('bun-tsr-shared:')
+    for (const [specifier, virtual] of r.virtuals) {
+      if (specifier.startsWith('bun-tsr-split:')) {
+        expect(virtual).toContain('from "bun-tsr-shared:')
+      }
+    }
+  })
+
+  test('exported and reassigned shared binding stays live via holder accessors', () => {
+    const r = split(
+      `${head}export let count = 0\nexport const Route = createFileRoute('/')({ loader: () => ++count, component: () => <div>{count}</div> })`,
+    )!
+    expect(r.sharedBindings).toEqual(['count'])
+    expect(r.reference).toContain('export { count } from "bun-tsr-shared:')
+    expect(r.reference).toContain('++$$sharedState.count')
+    const shared = r.virtuals.get(sharedSpecifier(file))!
+    expect(shared).toContain('get count() { return count }')
+    expect(shared).toContain('export { count }')
+  })
+
+  test('export { x as y } holder binding re-exports live from shared', () => {
+    const r = split(
+      `${head}let count = 0\nexport { count as c }\nexport const Route = createFileRoute('/')({ loader: () => ++count, component: () => <div>{count}</div> })`,
+    )!
+    expect(r.reference).toContain('export { count as c } from "bun-tsr-shared:')
+    const virtual = [...r.virtuals.values()][0]!
+    expect(virtual).not.toContain('export { count')
+  })
+
+  test('object-form loader splits by handler, keeping staleReloadMode', () => {
+    const r = split(
+      `${head}const s = { n: 0 }\nexport const Route = createFileRoute('/')({ loader: { handler: async () => s.n, staleReloadMode: 'background' }, component: () => <div>{s.n}</div> })`,
+      { defaultBehavior: [['loader'], ['component']] },
+    )!
+    expect(r.splitNodes).toEqual(['loader', 'component'])
+    expect(r.reference).toContain("staleReloadMode: 'background'")
+    expect(r.reference).toContain('handler: lazyFn($$splitLoaderImporter')
+    const loaderVirtual = r.virtuals.get(splitSpecifier(file, ['loader']))!
+    expect(loaderVirtual).toContain('export const loader = async () => s.n')
+  })
+
+  test('object-form loader with spread is left in the reference', () => {
+    const r = split(
+      `${head}const s = { n: 0 }\nconst extra = { staleReloadMode: 'background' }\nexport const Route = createFileRoute('/')({ loader: { handler: async () => s.n, ...extra }, component: () => <div>{s.n}</div> })`,
+      { defaultBehavior: [['loader'], ['component']] },
+    )!
+    expect(r.splitNodes).toEqual(['component'])
+    expect(r.reference).toContain('handler: async () => s.n')
+  })
+
+  test('namespace / import-equals dependencies are not extracted dangling', () => {
+    for (const decl of [
+      `namespace N { export const n = 1 }\nconst s = { n: N.n }`,
+      `import cfg = require('./cfg')\nconst s = { n: cfg.n }`,
+    ]) {
+      const r = split(
+        `${head}${decl}\nexport const Route = createFileRoute('/')({ loader: () => s.n, component: () => <div>{s.n}</div> })`,
+      )!
+      expect(r.sharedBindings).toEqual([])
+      expect(r.virtuals.has(sharedSpecifier(file))).toBe(false)
+    }
+  })
+
+  test('destructured declarator with a Route dependency is unshared whole', () => {
+    const r = split(
+      `${head}const { a, b } = { a: () => Route.id, b: 2 }\nexport const Route = createFileRoute('/')({ loader: () => [a, b], component: () => <div>{b}</div> })`,
+    )!
+    expect(r.sharedBindings).toEqual([])
+  })
+
+  test('same-group bindings are not shared', () => {
+    const r = split(
+      `${head}const s = { n: 0 }\nexport const Route = createFileRoute('/')({ component: () => <div>{s.n}</div>, pendingComponent: () => <div>{s.n}</div> })`,
+      { defaultBehavior: [['component', 'pendingComponent']] },
+    )!
+    expect(r.sharedBindings).toEqual([])
+  })
 })

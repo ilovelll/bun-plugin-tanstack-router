@@ -6,7 +6,13 @@
  * options form group `-1`) is extracted into a shared virtual module so
  * it is initialised exactly once, instead of once per chunk.
  *
- * The official plugin uses `@babel/traverse` for scope analysis. To keep
+ * The official plugin's helpers live in `@tanstack/router-utils`
+ * (public, but they return name sets only — no occurrence positions,
+ * write/shorthand flags, or export-form bookkeeping, which the holder
+ * rewriting and reachability narrowing here need; their walker also
+ * has no enum candidate and counts some type positions). Adopting
+ * them, or `@babel/traverse`, would add a dependency and a second,
+ * inconsistent analysis next to the one the edits require. To keep
  * this package at two dependencies (`@babel/parser` +
  * `@tanstack/router-generator`) the reference collector below is a
  * hand-written scope-aware walker over the parser AST. It only answers
@@ -101,7 +107,9 @@ function blockDeclaredNames(body: Array<AstNode>): Set<string> {
     } else if (
       (decl.type === 'FunctionDeclaration' ||
         decl.type === 'ClassDeclaration' ||
-        decl.type === 'TSEnumDeclaration') &&
+        decl.type === 'TSEnumDeclaration' ||
+        decl.type === 'TSModuleDeclaration' ||
+        decl.type === 'TSImportEqualsDeclaration') &&
       asNode(decl.id)?.type === 'Identifier'
     ) {
       names.add(asNode(decl.id)!.name as string)
@@ -355,8 +363,31 @@ class ReferenceCollector {
       case 'TSTypeAliasDeclaration':
       case 'TSInterfaceDeclaration':
       case 'TSDeclareFunction':
-      case 'TSModuleDeclaration':
         return
+      case 'TSModuleDeclaration': {
+        // A namespace body can reference outer bindings; its own
+        // declarations shadow them.
+        const body = asNode(node.body)
+        const statements =
+          body?.type === 'TSModuleBlock'
+            ? asNodes(body.body)
+            : body
+              ? [body]
+              : []
+        this.walkBlock(statements, scopes)
+        return
+      }
+      case 'TSImportEqualsDeclaration':
+        // `import x = ns.y` references `ns`; `import x = require('…')`
+        // references nothing local.
+        this.walk(asNode(node.moduleReference), scopes)
+        return
+      case 'TSQualifiedName': {
+        let left = asNode(node.left)
+        while (left?.type === 'TSQualifiedName') left = asNode(left.left)
+        if (left) this.walk(left, scopes)
+        return
+      }
       case 'ExportNamedDeclaration':
       case 'ExportDefaultDeclaration':
         // Specifiers are handled by the caller (exported-name bookkeeping);
@@ -616,7 +647,23 @@ export interface TopLevelBinding {
   declarator?: AstNode
   /** All names bound by the same declarator (destructuring siblings). */
   siblings: Array<string>
+  /** Exported in any form (declaration, specifier, `export default x`). */
   exported: boolean
+  /**
+   * Exported by an inline named declaration (`export const x = …`).
+   * Removing the declaration removes the export, so the reference
+   * module must re-export it from the shared module. (Specifier form
+   * `export { x as y }` stays behind and is satisfied by the import;
+   * `export default x` likewise.)
+   */
+  namedDeclarationExported: boolean
+  /**
+   * Exported by `export default function/class Name …`. Removing the
+   * declaration removes the default export, so the reference module
+   * must re-export it as `default` from the shared module. (The
+   * official plugin loses/crashes on this form; see README.)
+   */
+  defaultDeclarationExported: boolean
   kind: 'variable' | 'function' | 'class' | 'enum'
 }
 
@@ -631,6 +678,7 @@ export function collectTopLevelBindings(
 ): Map<string, TopLevelBinding> {
   const bindings = new Map<string, TopLevelBinding>()
   const exportedViaSpecifier = new Set<string>()
+  const exportedViaDefaultIdentifier = new Set<string>()
   for (const stmt of programBody) {
     if (stmt.type === 'ExportNamedDeclaration' && !stmt.source) {
       for (const specifier of asNodes(stmt.specifiers)) {
@@ -639,13 +687,18 @@ export function collectTopLevelBindings(
           exportedViaSpecifier.add(local.name as string)
         }
       }
+    } else if (stmt.type === 'ExportDefaultDeclaration') {
+      const declaration = asNode(stmt.declaration)
+      if (declaration?.type === 'Identifier') {
+        exportedViaDefaultIdentifier.add(declaration.name as string)
+      }
     }
   }
   for (const stmt of programBody) {
-    const exported =
-      stmt.type === 'ExportNamedDeclaration' ||
-      stmt.type === 'ExportDefaultDeclaration'
-    const decl = exported ? asNode(stmt.declaration) : stmt
+    const namedExported = stmt.type === 'ExportNamedDeclaration'
+    const defaultExported = stmt.type === 'ExportDefaultDeclaration'
+    const decl =
+      namedExported || defaultExported ? asNode(stmt.declaration) : stmt
     if (!decl || decl.declare) continue
     if (decl.type === 'VariableDeclaration') {
       for (const declarator of asNodes(decl.declarations)) {
@@ -657,7 +710,12 @@ export function collectTopLevelBindings(
             declaration: decl,
             declarator,
             siblings,
-            exported: exported || exportedViaSpecifier.has(name),
+            exported:
+              namedExported ||
+              exportedViaSpecifier.has(name) ||
+              exportedViaDefaultIdentifier.has(name),
+            namedDeclarationExported: namedExported,
+            defaultDeclarationExported: false,
             kind: 'variable',
           })
         }
@@ -675,7 +733,13 @@ export function collectTopLevelBindings(
         statement: stmt,
         declaration: decl,
         siblings: [name],
-        exported: exported || exportedViaSpecifier.has(name),
+        exported:
+          namedExported ||
+          defaultExported ||
+          exportedViaSpecifier.has(name) ||
+          exportedViaDefaultIdentifier.has(name),
+        namedDeclarationExported: namedExported,
+        defaultDeclarationExported: defaultExported,
         kind:
           decl.type === 'FunctionDeclaration'
             ? 'function'

@@ -7,7 +7,11 @@
  * against this plugin's splitRouteFile API instead of upstream snapshots.
  */
 import { describe, expect, test } from 'bun:test'
-import { splitRouteFile, splitSpecifier } from '../src/code-splitter'
+import {
+  sharedSpecifier,
+  splitRouteFile,
+  splitSpecifier,
+} from '../src/code-splitter'
 import { injectHmrAccept } from '../src/hmr'
 
 const file = '/app/src/routes/posts.tsx'
@@ -104,13 +108,21 @@ describe('upstream code-splitter fixtures', () => {
     )
   })
 
-  test('other exports are retained in both modules', () => {
+  test('other exports are retained; exported split component is shared, not duplicated', () => {
+    // Upstream refuses to split an exported component identifier; we
+    // extract it into the shared module and re-export it, so there is
+    // exactly one declaration.
     const r = split(
       `${head}export function Layout() { return <main>L</main> }\nexport const SIDEBAR_WIDTH = '150px'\nexport const Route = createFileRoute('/_layout')({ component: Layout })`,
     )!
-    expect(r.reference).toContain('export function Layout')
+    expect(r.sharedBindings).toEqual(['Layout'])
+    expect(r.reference).toContain('export { Layout } from "bun-tsr-shared:')
     expect(r.reference).toContain('SIDEBAR_WIDTH')
-    expect([...r.virtuals.values()][0]).toContain('export function Layout')
+    expect(r.reference).not.toContain('function Layout')
+    expect([...r.virtuals.values()][0]).not.toContain('function Layout')
+    expect(r.virtuals.get(sharedSpecifier(file))).toContain(
+      'export function Layout',
+    )
   })
 
   test('export default component still splits', () => {
@@ -118,8 +130,12 @@ describe('upstream code-splitter fixtures', () => {
       `${head}export const Route = createFileRoute('/home')({ component: Home })\nexport default function Home() { return <div>H</div> }`,
     )!
     expect(r.splitNodes).toEqual(['component'])
-    expect([...r.virtuals.values()][0]).toContain(
-      'export default function Home',
+    // One declaration, in the shared module; the reference preserves
+    // the default export as a live re-export.
+    expect(r.sharedBindings).toEqual(['Home'])
+    expect(r.reference).toContain('export { Home as default } from')
+    expect(r.virtuals.get(sharedSpecifier(file))).toContain(
+      'export function Home',
     )
   })
 

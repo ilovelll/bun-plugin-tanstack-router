@@ -125,12 +125,27 @@ between two split groups) are extracted into a shared chunk, like the
 official plugin's `?tsr-shared=1` module, so a shared mutable singleton
 is initialised exactly once and mutations from `beforeLoad`/`loader`
 are visible in the lazily loaded component. This includes transitive
-dependencies, destructured declarations (extracted whole), classes and
-mutually recursive helpers. A shared `let` that code outside the shared
-chunk reassigns directly lives on an exported holder object (imports
-are read-only). Bindings that depend on the `Route` binding itself are
-not extracted — same as upstream; split code gets `Route` back via
+dependencies, destructured declarations (extracted whole), classes,
+enums and mutually recursive helpers. A shared binding that code
+outside the shared chunk reassigns directly lives behind a holder
+object with accessors over the real binding (imports are read-only),
+so even an exported, reassigned binding can be re-exported live.
+Bindings that depend on the `Route` binding itself are not extracted
+— same as upstream; split code gets `Route` back via
 `getRouteApi(routeId)`.
+
+Audited against the official plugin's `computeSharedBindings`
+(`@tanstack/router-plugin` 1.170.3), a few places deliberately differ
+where upstream double-initialises or emits broken code: method,
+spread and computed-key route options and top-level side effects /
+exported declarations count as reference-side uses; an exported split
+component is extracted to the shared chunk and re-exported instead of
+not being split at all (unless it depends on `Route`, where we match
+upstream and leave it unsplit); `export { x as y }` and
+`export default function/class` shared bindings keep their exports;
+object-form loaders (`loader: { handler, staleReloadMode }`) split by
+handler instead of throwing in the virtual compiler; and top-level
+side effects do not run again when a split chunk loads.
 
 ### Dev server + HMR
 
@@ -307,12 +322,19 @@ with `bunx playwright install chromium`.
   extracted into a shared chunk so they initialise once. References to
   the route itself from split code (`Route.useSearch()`,
   `Route.useParams()`, `Route.fullPath`, ...) are handled: the binding
-  is recreated in the split chunk via `getRouteApi(routeId)`. Remaining
-  narrow gaps: a shared binding that is both exported and reassigned
-  from outside the shared chunk is not extracted (a live re-export of a
-  holder-backed binding is not possible), and object-form loaders
-  (`loader: { handler, staleReloadMode }`) split as a whole instead of
-  by handler.
+  is recreated in the split chunk via `getRouteApi(routeId)`. In the
+  places listed under [Automatic code splitting](#automatic-code-splitting)
+  this is deliberately more correct than upstream 1.170.3 (holder
+  accessors for reassigned exports, handler-split object loaders,
+  exported split components shared instead of unsplit, method/spread/
+  computed options and side effects attributed to the reference side).
+  Remaining narrow gaps: bindings depending on `Route`, on a namespace
+  or on an `import x = …` alias are not extracted (upstream extracts
+  the latter two and leaves a dangling reference in the shared
+  module), an object-form loader that is not a simple literal (spread,
+  computed keys, identifier form) stays in the reference module, and a
+  top-level statement that references a non-shared local binding is
+  still retained in split chunks, as upstream does.
 - **Route tree generation is identical.** Same generator, same options,
   same `tsr.config.json`, same route-file scaffolding. Switching a project
   between Vite and Bun does not change the generated file.
