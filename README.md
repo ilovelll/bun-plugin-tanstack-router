@@ -192,7 +192,16 @@ It covers the full usage surface:
 ```sh
 bun run demo:build          # bundle examples/full to examples/full/dist
 bun run demo:dev            # watch routes + rebuild + serve on :3001
+bun run demo:e2e            # Playwright click-through of every demo entry
 ```
+
+The E2E suite (`examples/full/e2e/demo.e2e.ts`) builds the demo, serves
+the same static artifact as GitHub Pages, and clicks through every
+reachable entry in a real Chromium: login guard + redirect back, both
+mock roles, permission guard, posts tabs/filter search params, post
+detail + `remountDeps`, `useBlocker` cancel/confirm, error/404 pages,
+logout. It needs a Chromium binary — set `CHROMIUM_PATH`, or install one
+with `bunx playwright install chromium`.
 
 ## Differences from the Vite plugin
 

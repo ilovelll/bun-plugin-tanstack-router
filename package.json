@@ -45,7 +45,8 @@
     "example:dev": "bun run examples/basic/dev.ts",
     "example:typecheck": "tsc --noEmit -p examples/basic/tsconfig.json",
     "demo:build": "bun run examples/full/build.ts",
-    "demo:dev": "bun run examples/full/dev.ts"
+    "demo:dev": "bun run examples/full/dev.ts",
+    "demo:e2e": "bun run examples/full/e2e/demo.e2e.ts"
   },
   "dependencies": {
     "@babel/parser": "^8.1.9",
@@ -67,6 +68,7 @@
     "@types/bun": "^1.5.0",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "playwright-core": "^1.66.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^7.1.2",

@@ -22,10 +22,11 @@ function LoginComponent() {
   const { queryClient } = Route.useRouteContext()
 
   async function signIn(role: 'user' | 'admin') {
-    loginAs(role)
-    await queryClient.invalidateQueries({ queryKey: sessionQuery.queryKey })
-    // redirect search param carries the originally requested href.
-    await navigate({ href: redirectTo ?? '/' })
+    const session = loginAs(role)
+    queryClient.setQueryData(sessionQuery.queryKey, session)
+    // redirect search param carries the originally requested href
+    // (router-internal path, without basepath).
+    await navigate({ to: redirectTo ?? '/' })
   }
 
   return (
