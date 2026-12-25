@@ -82,6 +82,57 @@ export const Route = createFileRoute('/x')({
     expect(virtual).not.toContain("'../lib/helper'")
   })
 
+  test('virtual recreates Route via getRouteApi when split code references it', () => {
+    // Regression: component functions calling Route.useSearch() /
+    // Route.useParams() ended up in chunks where Route was undefined
+    // ("Can't find variable: Route" at runtime).
+    const result = splitRouteFile({
+      code: `
+import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/posts/$id')({
+  validateSearch: (search: Record<string, unknown>) => ({
+    tab: String(search.tab ?? ''),
+  }),
+  component: PostComponent,
+  errorComponent: () => <p>{Route.id}</p>,
+})
+function PostComponent() {
+  const { id } = Route.useParams()
+  const { tab } = Route.useSearch()
+  return (
+    <p>
+      {id}:{tab}:{Route.fullPath}
+    </p>
+  )
+}
+`,
+      filename: '/app/src/routes/posts.$id.tsx',
+    })!
+    for (const virtual of result.virtuals.values()) {
+      expect(virtual).toContain('getRouteApi as $$getRouteApi')
+      expect(virtual).toContain(
+        'const Route = Object.assign($$getRouteApi("/posts/$id"), { fullPath: "/posts/$id" })',
+      )
+      expect(virtual).not.toContain('export const Route')
+    }
+  })
+
+  test('virtual does not import Route when split code ignores it', () => {
+    const result = splitRouteFile({
+      code: `
+import { createFileRoute } from '@tanstack/react-router'
+export const Route = createFileRoute('/x')({
+  beforeLoad: () => Route.id,
+  component: () => <p>hi</p>,
+})
+`,
+      filename: '/app/src/routes/x.tsx',
+    })!
+    const virtual = [...result.virtuals.values()][0]!
+    expect(virtual).not.toContain('$$getRouteApi')
+    expect(virtual).not.toContain('import { Route }')
+  })
+
   test('defaultBehavior can split loader via lazyFn and pendingComponent', () => {
     const result = splitRouteFile({
       code: routeCode,
@@ -189,9 +240,16 @@ export const Route = createRootRoute({ component: () => <Outlet /> })
     'src/routes/index.tsx': `
 import { createFileRoute } from '@tanstack/react-router'
 export const Route = createFileRoute('/')({
+  validateSearch: (search: Record<string, unknown>) => ({
+    q: String(search.q ?? ''),
+  }),
   beforeLoad: () => 'GUARD_MARKER',
-  component: () => <p>INDEX_COMPONENT_MARKER</p>,
+  component: IndexComponent,
 })
+function IndexComponent() {
+  const { q } = Route.useSearch()
+  return <p>INDEX_COMPONENT_MARKER:{q}</p>
+}
 `,
     'src/routes/about.tsx': `
 import { createFileRoute } from '@tanstack/react-router'
@@ -239,6 +297,14 @@ describe('autoCodeSplitting end to end', () => {
     expect(main.text).not.toContain('ABOUT_COMPONENT_MARKER')
     expect(chunks.some((c) => c.text.includes('INDEX_COMPONENT_MARKER'))).toBe(
       true,
+    )
+    // The chunk using Route.useSearch() must define/import Route, not
+    // reference a free variable (runtime "Can't find variable: Route").
+    const indexChunk = chunks.find((c) =>
+      c.text.includes('INDEX_COMPONENT_MARKER'),
+    )!
+    expect(indexChunk.text).toMatch(
+      /import\s*\{[^}]*\bRoute\b[^}]*\}\s*from|(?:var|let|const)\s+Route\b|Route\s*=/,
     )
     expect(chunks.some((c) => c.text.includes('ABOUT_COMPONENT_MARKER'))).toBe(
       true,

@@ -204,7 +204,10 @@ bun run demo:dev            # watch routes + rebuild + serve on :3001
   bindings shared between split and non-split options are not extracted
   into a shared chunk, so a shared _mutable_ module-level binding would
   be initialised once per chunk instead of once overall. Shared imports
-  are deduplicated by the bundler as usual. `addHmr` is accepted for
+  are deduplicated by the bundler as usual. References to the route
+  itself from split code (`Route.useSearch()`, `Route.useParams()`,
+  `Route.fullPath`, ...) are handled: the binding is recreated in the
+  split chunk via `getRouteApi(routeId)`. `addHmr` is accepted for
   option compatibility and is a no-op.
 - **Route tree generation is identical.** Same generator, same options,
   same `tsr.config.json`, same route-file scaffolding. Switching a project

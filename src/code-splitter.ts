@@ -26,6 +26,13 @@ import type {
  *   file with the `Route` export replaced by plain exports of the split
  *   nodes in that group. With `Bun.build({ splitting: true })` each
  *   virtual module becomes its own chunk, loaded on demand by the router.
+ *   Split code commonly references the route itself (`Route.useSearch()`,
+ *   `Route.useParams()`, `Route.fullPath`, ...), so when a virtual module
+ *   still references the route binding it is recreated there with
+ *   `getRouteApi(routeId)` — the API TanStack provides for code-split
+ *   files — plus a computed `fullPath`. (Importing the real `Route` back
+ *   from the reference module would form a static/dynamic cycle that
+ *   Bun's splitter merges into the main chunk, defeating the split.)
  * - Dead code left behind on either side (the component implementation in
  *   the reference module, guard-only imports in the virtual module) is
  *   removed by Bun's tree shaking.
@@ -164,6 +171,10 @@ interface RouteCall {
   options: ObjectExpression
   /** Range of the whole `export const Route = ...` statement, if exported that way. */
   routeStatement?: { start: number; end: number }
+  /** Name of the route binding (`Route`), when declared at top level. */
+  routeName?: string
+  /** Whether the route binding is exported (so virtuals can import it). */
+  routeExported?: boolean
 }
 
 function findRouteCall(ast: File): RouteCall | undefined {
@@ -244,7 +255,132 @@ function findRouteCall(ast: File): RouteCall | undefined {
     visit(stmt, { start: stmt.start!, end: stmt.end! })
     if (found) break
   }
+  if (found?.routeStatement) {
+    // Identify the top-level binding the route call is assigned to
+    // (`export const Route = createFileRoute(...)({...})`) so virtual
+    // modules can import it back when split code references it.
+    const exportedNames = new Set<string>()
+    for (const stmt of ast.program.body) {
+      if (stmt.type === 'ExportNamedDeclaration' && !stmt.source) {
+        for (const specifier of stmt.specifiers) {
+          if (
+            specifier.type === 'ExportSpecifier' &&
+            specifier.local.type === 'Identifier'
+          ) {
+            exportedNames.add(specifier.local.name)
+          }
+        }
+      }
+    }
+    for (const stmt of ast.program.body) {
+      if (stmt.start !== found.routeStatement.start) continue
+      const decl =
+        stmt.type === 'ExportNamedDeclaration' ? stmt.declaration : stmt
+      if (decl?.type !== 'VariableDeclaration') break
+      for (const declarator of decl.declarations) {
+        if (
+          declarator.id.type === 'Identifier' &&
+          declarator.init &&
+          declarator.init.start! <= found.options.start! &&
+          declarator.init.end! >= found.options.end!
+        ) {
+          found.routeName = declarator.id.name
+          found.routeExported =
+            stmt.type === 'ExportNamedDeclaration' ||
+            exportedNames.has(declarator.id.name)
+        }
+      }
+      break
+    }
+  }
   return found
+}
+
+/**
+ * Does code that ends up in a virtual module reference the route binding?
+ * That is: split option values themselves (inline components calling
+ * `Route.useSearch()`), plus everything outside the route statement
+ * (component functions declared below it). Non-split options such as
+ * `beforeLoad` stay in the reference module, so references there do not
+ * count.
+ */
+function virtualReferencesRoute(
+  ast: File,
+  routeCall: RouteCall,
+  splitProps: Array<ObjectProperty>,
+): boolean {
+  const name = routeCall.routeName
+  if (!name || !routeCall.routeExported || !routeCall.routeStatement) {
+    return false
+  }
+  const inRange = (
+    node: { start?: number; end?: number },
+    range: { start: number; end: number },
+  ) => node.start! >= range.start && node.end! <= range.end
+  const splitRanges = splitProps.map((prop) => ({
+    start: prop.value.start!,
+    end: prop.value.end!,
+  }))
+
+  let referenced = false
+  const visit = (node: unknown, parent?: Record<string, unknown>) => {
+    if (referenced || !node || typeof node !== 'object') return
+    const n = node as {
+      type?: string
+      name?: string
+      start?: number
+      end?: number
+      computed?: boolean
+    }
+    if (n.type === 'Identifier' && n.name === name && n.start !== undefined) {
+      const retained =
+        !inRange(n, routeCall.routeStatement!) ||
+        splitRanges.some((range) => inRange(n, range))
+      // Skip non-reference positions: `obj.Route`, `{ Route: 1 }` keys,
+      // import/export specifiers and declaration ids.
+      const parentType = parent?.type as string | undefined
+      const isMemberProperty =
+        parentType === 'MemberExpression' &&
+        parent!.property === node &&
+        !parent!.computed
+      const isPropertyKey =
+        (parentType === 'ObjectProperty' || parentType === 'ObjectMethod') &&
+        parent!.key === node &&
+        !parent!.computed
+      const isSpecifier =
+        parentType === 'ImportSpecifier' ||
+        parentType === 'ExportSpecifier' ||
+        parentType === 'ImportDefaultSpecifier' ||
+        parentType === 'ImportNamespaceSpecifier'
+      const isDeclarationId =
+        (parentType === 'VariableDeclarator' && parent!.id === node) ||
+        ((parentType === 'FunctionDeclaration' ||
+          parentType === 'FunctionExpression' ||
+          parentType === 'ClassDeclaration') &&
+          parent!.id === node)
+      if (
+        retained &&
+        !isMemberProperty &&
+        !isPropertyKey &&
+        !isSpecifier &&
+        !isDeclarationId
+      ) {
+        referenced = true
+        return
+      }
+    }
+    for (const value of Object.values(node as Record<string, unknown>)) {
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          visit(item, node as Record<string, unknown>)
+        }
+      } else if (value && typeof value === 'object' && 'type' in value) {
+        visit(value, node as Record<string, unknown>)
+      }
+    }
+  }
+  visit(ast.program)
+  return referenced
 }
 
 /** Parse a literal `codeSplitGroupings: [['component'], ...]` option. */
@@ -441,26 +577,26 @@ export function splitRouteFile(opts: {
       text: '',
     })
   }
+  // Keep directive prologue ('use client') and leading pragma comments
+  // (@jsxImportSource) in effect: generated imports go after them.
+  let insertAt = 0
+  for (const directive of ast.program.directives ?? []) {
+    insertAt = Math.max(insertAt, directive.end!)
+  }
+  for (const stmt of ast.program.body) {
+    const isDirective =
+      stmt.type === 'ExpressionStatement' &&
+      stmt.expression.type === 'StringLiteral'
+    if (isDirective) insertAt = stmt.end!
+    else break
+  }
+  if (insertAt === 0) {
+    const first = ast.program.body[0] as
+      { leadingComments?: Array<{ end: number }> } | undefined
+    const lastComment = first?.leadingComments?.at(-1)
+    if (lastComment) insertAt = lastComment.end
+  }
   if (strategiesUsed.size > 0) {
-    // Keep directive prologue ('use client') and leading pragma comments
-    // (@jsxImportSource) in effect: generated imports go after them.
-    let insertAt = 0
-    for (const directive of ast.program.directives ?? []) {
-      insertAt = Math.max(insertAt, directive.end!)
-    }
-    for (const stmt of ast.program.body) {
-      const isDirective =
-        stmt.type === 'ExpressionStatement' &&
-        stmt.expression.type === 'StringLiteral'
-      if (isDirective) insertAt = stmt.end!
-      else break
-    }
-    if (insertAt === 0) {
-      const first = ast.program.body[0] as
-        { leadingComments?: Array<{ end: number }> } | undefined
-      const lastComment = first?.leadingComments?.at(-1)
-      if (lastComment) insertAt = lastComment.end
-    }
     referenceEdits.push({
       start: insertAt,
       end: insertAt,
@@ -506,6 +642,43 @@ export function splitRouteFile(opts: {
         })
       }
     }
+    // Split code referencing the route binding (`Route.useSearch()` in
+    // the component, ...) needs it back. Recreate it with
+    // `getRouteApi(routeId)` (hooks + id) and a computed `fullPath`
+    // (route id minus pathless `_layout` segments). When the route id
+    // is not a literal we cannot do that, so fall back to importing the
+    // real binding from the reference module — correct, though Bun may
+    // merge that cycle into the main chunk.
+    const referencesRoute = virtualReferencesRoute(
+      ast,
+      routeCall,
+      present.map((node) => propsByKey.get(node)!),
+    )
+    const fullPath =
+      '/' +
+      routeCall.routeId
+        .split('/')
+        .filter((segment) => segment && !segment.startsWith('_'))
+        .join('/')
+    const routeImportEdits: Array<Edit> = !referencesRoute
+      ? []
+      : routeCall.routeId
+        ? [
+            {
+              start: insertAt,
+              end: insertAt,
+              text:
+                `\nimport { getRouteApi as $$getRouteApi } from ${JSON.stringify(pkg)}\n` +
+                `const ${routeCall.routeName} = Object.assign($$getRouteApi(${JSON.stringify(routeCall.routeId)}), { fullPath: ${JSON.stringify(fullPath)} })\n`,
+            },
+          ]
+        : [
+            {
+              start: insertAt,
+              end: insertAt,
+              text: `\nimport { ${routeCall.routeName} } from ${JSON.stringify(filename)}\n`,
+            },
+          ]
     let virtual: string
     if (routeCall.routeStatement) {
       // Replace the whole `export const Route = createFileRoute(...)({...})`
@@ -513,6 +686,7 @@ export function splitRouteFile(opts: {
       // declaration/import stays and is tree-shaken as needed.
       virtual = applyEdits(code, [
         ...specifierEdits,
+        ...routeImportEdits,
         {
           start: routeCall.routeStatement.start,
           end: routeCall.routeStatement.end,
