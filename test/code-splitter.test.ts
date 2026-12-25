@@ -66,6 +66,22 @@ describe('splitRouteFile', () => {
     expect(componentVirtual).not.toContain('export const Route')
   })
 
+  test('virtual modules rewrite relative imports to absolute paths', () => {
+    const result = splitRouteFile({
+      code: `
+import { createFileRoute } from '@tanstack/react-router'
+import { helper } from '../lib/helper'
+export const Route = createFileRoute('/x')({
+  component: () => <p>{helper}</p>,
+})
+`,
+      filename: '/app/src/routes/x.tsx',
+    })
+    const virtual = [...result!.virtuals.values()][0]!
+    expect(virtual).toContain('"/app/src/lib/helper"')
+    expect(virtual).not.toContain("'../lib/helper'")
+  })
+
   test('defaultBehavior can split loader via lazyFn and pendingComponent', () => {
     const result = splitRouteFile({
       code: routeCode,

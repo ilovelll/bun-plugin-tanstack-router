@@ -39,11 +39,13 @@
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target bun --external @tanstack/router-generator",
     "test": "bun test",
-    "lint": "bun check && bun check -p examples/basic && bun fmt --check src test examples README.md package.json",
+    "lint": "bun check && bun check -p examples/basic && bun check -p examples/full && bun fmt --check src test examples README.md package.json",
     "typecheck": "bun check",
     "example:build": "bun run examples/basic/build.ts",
     "example:dev": "bun run examples/basic/dev.ts",
-    "example:typecheck": "tsc --noEmit -p examples/basic/tsconfig.json"
+    "example:typecheck": "tsc --noEmit -p examples/basic/tsconfig.json",
+    "demo:build": "bun run examples/full/build.ts",
+    "demo:dev": "bun run examples/full/dev.ts"
   },
   "dependencies": {
     "@babel/parser": "^8.1.9",
@@ -58,7 +60,9 @@
     }
   },
   "devDependencies": {
+    "@tanstack/react-query": "^5.108.9",
     "@tanstack/react-router": "^1.172.1",
+    "@tanstack/react-router-devtools": "^1.167.7",
     "@types/babel__parser": "^7.0.0",
     "@types/bun": "^1.5.0",
     "@types/react": "^19.3.4",

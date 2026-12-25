@@ -168,6 +168,32 @@ bun run example:dev         # watch routes + rebuild + serve on :3000
 bun run example:typecheck   # tsc --noEmit
 ```
 
+## Live demo
+
+**https://ilovelll.github.io/bun-plugin-tanstack-router/** — built by
+`Bun.build` + this plugin (`autoCodeSplitting: true`, `splitting: true`)
+from [`examples/full`](./examples/full) and deployed to GitHub Pages.
+It covers the full usage surface:
+
+- file routes → generated `routeTree.gen.ts`, per-route split chunks
+- `_app` pathless layout + nested `_app.posts` layout, index routes, `$id`
+- `createRootRouteWithContext` + `Register` type registration
+- `basepath`, `context: { queryClient }`, `defaultPreload: 'intent'`,
+  `scrollRestoration`
+- `beforeLoad` login guard redirecting to `/login` with `search.redirect`
+  (mock sign-in as demo user or admin)
+- `requirePermission` guard redirecting to `/forbidden`
+- `validateSearch` + Zod, typed `useSearch`, navigate-driven tabs/filter
+- `loader` preloading via the query client, `pendingComponent`,
+  `errorComponent` / `notFoundComponent`
+- `useNavigate` / `useParams` / `useLocation` / `useBlocker`, `remountDeps`
+- `TanStackRouterDevtools`
+
+```sh
+bun run demo:build          # bundle examples/full to examples/full/dist
+bun run demo:dev            # watch routes + rebuild + serve on :3001
+```
+
 ## Differences from the Vite plugin
 
 - **No dev server / HMR.** Vite's plugin hooks into Vite's dev server and

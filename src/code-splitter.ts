@@ -1,3 +1,4 @@
+import path from 'node:path'
 import { parse } from '@babel/parser'
 import type {
   CallExpression,
@@ -481,12 +482,37 @@ export function splitRouteFile(opts: {
         return `export const ${node} = ${valueSource}`
       })
       .join('\n')
+    // Virtual modules live in a Bun plugin namespace, where relative
+    // specifiers do not resolve against the route file (resolveDir is
+    // ignored there), so rewrite relative import/export sources to
+    // absolute paths.
+    const dir = path.dirname(filename)
+    const specifierEdits: Array<Edit> = []
+    for (const stmt of ast.program.body) {
+      const source =
+        stmt.type === 'ImportDeclaration' ||
+        stmt.type === 'ExportNamedDeclaration' ||
+        stmt.type === 'ExportAllDeclaration'
+          ? stmt.source
+          : undefined
+      if (
+        source &&
+        (source.value.startsWith('./') || source.value.startsWith('../'))
+      ) {
+        specifierEdits.push({
+          start: source.start!,
+          end: source.end!,
+          text: JSON.stringify(path.resolve(dir, source.value)),
+        })
+      }
+    }
     let virtual: string
     if (routeCall.routeStatement) {
       // Replace the whole `export const Route = createFileRoute(...)({...})`
       // statement with plain exports of the split nodes; every other
       // declaration/import stays and is tree-shaken as needed.
       virtual = applyEdits(code, [
+        ...specifierEdits,
         {
           start: routeCall.routeStatement.start,
           end: routeCall.routeStatement.end,
@@ -494,7 +520,7 @@ export function splitRouteFile(opts: {
         },
       ])
     } else {
-      virtual = `${code}\n${exports}\n`
+      virtual = `${applyEdits(code, specifierEdits)}\n${exports}\n`
     }
     virtuals.set(splitSpecifier(filename, present), virtual)
   }
