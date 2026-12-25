@@ -142,8 +142,19 @@ Vite-style `import.meta.hot` API. This plugin plugs into it via
 ```toml
 # bunfig.toml
 [serve.static]
-plugins = ["./dev-plugin.ts"]
+plugins = ["bun-plugin-tanstack-router/serve"]
 ```
+
+Bun's `bunfig.toml` plugin entries are bare module specifiers — there
+is no way to pass options there, and `Bun.serve` has no programmatic
+plugins API — so the package ships a ready-made preset instance at
+`bun-plugin-tanstack-router/serve` (defaults: `root` = cwd,
+`routesDirectory` `./src/routes`, `generatedRouteTree`
+`./src/routeTree.gen.ts`, `autoCodeSplitting: true`, `watch: true`).
+Generator options beyond that go in a `tsr.config.json` at the root.
+If you need options the preset cannot express (custom `root`,
+`autoCodeSplitting: false`, callbacks), point bunfig at your own
+module instead:
 
 ```ts
 // dev-plugin.ts

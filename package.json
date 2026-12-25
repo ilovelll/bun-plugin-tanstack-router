@@ -29,6 +29,10 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./serve": {
+      "types": "./src/serve.ts",
+      "default": "./src/serve.ts"
+    },
     "./package.json": "./package.json"
   },
   "files": [
